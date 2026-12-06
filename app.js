@@ -557,6 +557,8 @@ function beginFitRecording(workoutName) {
         startTime,
         samples: [],
         events: [],
+        laps: [],
+        currentLap: null,
         active: true,
         lastSampleAt: 0,
         activeTimerMs: 0,
@@ -564,8 +566,43 @@ function beginFitRecording(workoutName) {
     };
 
     fitRecording.events.push({ timestamp: startTime, eventType: 0 });
+    startFitLap(0);
     recordFitSample(true);
     console.log("FIT recording started.");
+}
+
+function startFitLap(intervalIndex) {
+    if (!fitRecording || !fitRecording.active) return;
+
+    const interval = activeStructuredWorkout &&
+        activeStructuredWorkout.intervals[intervalIndex];
+    const now = new Date();
+    fitRecording.currentLap = {
+        intervalIndex,
+        name: interval ? interval.name : `Interval ${intervalIndex + 1}`,
+        startTime: now,
+        endTime: null,
+        activeTimerMs: 0,
+        activeSegmentStartedAt: Date.now(),
+        samples: []
+    };
+}
+
+function closeFitLap(endTime = new Date()) {
+    if (!fitRecording || !fitRecording.currentLap) return;
+
+    const lap = fitRecording.currentLap;
+    if (lap.activeSegmentStartedAt !== null) {
+        lap.activeTimerMs += Math.max(0, endTime.getTime() - lap.activeSegmentStartedAt);
+    }
+    lap.activeSegmentStartedAt = null;
+    lap.endTime = endTime;
+
+    // Keep only laps that contain a real amount of workout time.
+    if (lap.activeTimerMs > 0) {
+        fitRecording.laps.push(lap);
+    }
+    fitRecording.currentLap = null;
 }
 
 function recordFitSample(force = false) {
@@ -598,6 +635,9 @@ function recordFitSample(force = false) {
     }
 
     fitRecording.samples.push(sample);
+    if (fitRecording.currentLap) {
+        fitRecording.currentLap.samples.push(sample);
+    }
     fitRecording.lastSampleAt = now;
 }
 
@@ -609,6 +649,10 @@ function pauseFitRecording() {
     if (fitRecording.activeSegmentStartedAt !== null) {
         fitRecording.activeTimerMs += now - fitRecording.activeSegmentStartedAt;
     }
+    if (fitRecording.currentLap && fitRecording.currentLap.activeSegmentStartedAt !== null) {
+        fitRecording.currentLap.activeTimerMs += now - fitRecording.currentLap.activeSegmentStartedAt;
+        fitRecording.currentLap.activeSegmentStartedAt = null;
+    }
     fitRecording.activeSegmentStartedAt = null;
     fitRecording.events.push({ timestamp: new Date(now), eventType: 1 });
 }
@@ -618,6 +662,9 @@ function resumeFitRecording() {
 
     const now = Date.now();
     fitRecording.activeSegmentStartedAt = now;
+    if (fitRecording.currentLap) {
+        fitRecording.currentLap.activeSegmentStartedAt = now;
+    }
     fitRecording.events.push({ timestamp: new Date(now), eventType: 0 });
     recordFitSample(true);
 }
@@ -699,22 +746,45 @@ async function createFitActivityBytes(recording) {
         }
     }
 
-    // Required Lap summary (one lap for the complete structured workout).
-    encoder.onMesg(Profile.MesgNum.LAP, {
-        event: 0,
-        eventType: 1,
-        startTime: start,
-        totalElapsedTime: elapsedSeconds,
-        totalTimerTime: timerSeconds,
-        ...(averageCadence === undefined ? {} : { avgCadence: averageCadence }),
-        ...(averagePower === undefined ? {} : { avgPower: averagePower }),
-        ...(maximumPower === undefined ? {} : { maxPower: maximumPower }),
-        timestamp: end
+    // Write one FIT lap for every structured workout interval reached.
+    // FIT summary messages are written after the record/event timeline.
+    const laps = recording.laps || [];
+    laps.forEach((lap, index) => {
+        const lapPower = lap.samples
+            .map(sample => sample.power)
+            .filter(value => Number.isFinite(value));
+        const lapCadence = lap.samples
+            .map(sample => sample.cadence)
+            .filter(value => Number.isFinite(value));
+        const lapAveragePower = lapPower.length
+            ? Math.round(lapPower.reduce((sum, value) => sum + value, 0) / lapPower.length)
+            : undefined;
+        const lapMaximumPower = lapPower.length ? Math.max(...lapPower) : undefined;
+        const lapAverageCadence = lapCadence.length
+            ? Math.round(lapCadence.reduce((sum, value) => sum + value, 0) / lapCadence.length)
+            : undefined;
+        const lapElapsedSeconds = Math.max(
+            0,
+            (lap.endTime.getTime() - lap.startTime.getTime()) / 1000
+        );
+
+        encoder.onMesg(Profile.MesgNum.LAP, {
+            messageIndex: index,
+            event: 9, // FIT Event.LAP
+            eventType: 1, // stop
+            startTime: lap.startTime,
+            totalElapsedTime: lapElapsedSeconds,
+            totalTimerTime: Math.max(0, lap.activeTimerMs / 1000),
+            ...(lapAverageCadence === undefined ? {} : { avgCadence: lapAverageCadence }),
+            ...(lapAveragePower === undefined ? {} : { avgPower: lapAveragePower }),
+            ...(lapMaximumPower === undefined ? {} : { maxPower: lapMaximumPower }),
+            timestamp: lap.endTime
+        });
     });
 
     // Required Session summary. Sport 2 = cycling, sub-sport 6 = indoor cycling.
     encoder.onMesg(Profile.MesgNum.SESSION, {
-        event: 0,
+        event: 8, // FIT Event.SESSION
         eventType: 1,
         startTime: start,
         sport: 2,
@@ -725,7 +795,7 @@ async function createFitActivityBytes(recording) {
         ...(averagePower === undefined ? {} : { avgPower: averagePower }),
         ...(maximumPower === undefined ? {} : { maxPower: maximumPower }),
         firstLapIndex: 0,
-        numLaps: 1,
+        numLaps: laps.length,
         timestamp: end,
         messageIndex: 0
     });
@@ -735,7 +805,7 @@ async function createFitActivityBytes(recording) {
         totalTimerTime: timerSeconds,
         numSessions: 1,
         type: 0,
-        event: 0,
+        event: 26, // FIT Event.ACTIVITY
         eventType: 1,
         timestamp: end
     });
@@ -754,6 +824,7 @@ async function finalizeFitRecording() {
     fitRecording.activeSegmentStartedAt = null;
     fitRecording.active = false;
     fitRecording.endTime = new Date(now);
+    closeFitLap(fitRecording.endTime);
     if (
         fitRecording.events.length === 0 ||
         fitRecording.events[fitRecording.events.length - 1].eventType === 0
@@ -1876,6 +1947,9 @@ async function advanceStructuredInterval() {
     advancingInterval = true;
 
     try {
+        // End the previous interval's lap at the interval boundary.
+        recordFitSample(true);
+        closeFitLap(new Date());
         structuredIntervalIndex++;
 
         if (
@@ -1892,9 +1966,10 @@ async function advanceStructuredInterval() {
         structuredIntervalRemainingMs =
             nextInterval.durationSeconds * 1000;
 
-        structuredIntervalStartedAt = Date.now();
-
         await setTrainerPower(nextInterval.watts);
+
+        structuredIntervalStartedAt = Date.now();
+        startFitLap(structuredIntervalIndex);
 
         renderStructuredWorkout();
 
