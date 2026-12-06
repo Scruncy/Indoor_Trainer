@@ -593,21 +593,30 @@ async function startManualERG() {
 
 async function stopManualERG() {
     try {
-        if (!manualERGActive) {
-            return;
-        }
+        if (!manualERGActive) return;
 
+        // Stop the current ERG session
         await stopTrainer();
+
+        // Switch to simulation mode (flat terrain)
+        await sendControlCommand([
+            0x11,
+            0x00, 0x00, // Wind speed: 0
+            0x00, 0x00, // Grade: 0%
+            40,         // Rolling resistance: 0.0040
+            51          // Wind resistance coefficient: 0.51
+        ]);
 
         manualERGActive = false;
         sessionStartedAt = null;
 
         setWorkoutState("ready");
 
-        console.log("Manual ERG stopped.");
+        console.log("Manual ERG stopped. Simulation mode requested.");
 
     } catch (error) {
         showError(error.message);
+        console.error(error);
     }
 }
 
@@ -1217,7 +1226,7 @@ async function pauseStructuredWorkout() {
         structuredIntervalStartedAt = null;
         structuredWorkoutRunning = false;
 
-        await pauseTrainer();
+        await stopTrainer();
 
         setWorkoutState("paused");
 
