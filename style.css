@@ -1,0 +1,800 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+
+* {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+}
+
+body {
+    background: #101214;
+    color: #f5f5f5;
+    font-family: 'Inter', sans-serif;
+}
+
+.app {
+    max-width: 1150px;
+    margin: auto;
+    padding: 30px 24px;
+}
+
+header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid #292d30;
+    padding-bottom: 24px;
+}
+
+.logo {
+    font-size: 27px;
+    font-weight: 800;
+    letter-spacing: -1px;
+}
+
+.logo span { color: #b7f34a; }
+
+.connection {
+    font-size: 11px;
+    color: #999;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    letter-spacing: 1px;
+}
+
+.status-dot {
+    height: 9px;
+    width: 9px;
+    border-radius: 50%;
+    background: #777;
+}
+
+.welcome {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 20px;
+    margin: 65px 0 45px;
+}
+
+.eyebrow {
+    font-size: 11px;
+    letter-spacing: 2px;
+    color: #b7f34a;
+    font-weight: 700;
+    margin-bottom: 15px;
+}
+
+h1 {
+    font-size: clamp(42px, 7vw, 68px);
+    line-height: 1.05;
+    letter-spacing: -3px;
+}
+
+h1 span { color: #b7f34a; }
+
+.subtitle {
+    color: #999;
+    margin-top: 18px;
+}
+
+button {
+    font-family: inherit;
+    cursor: pointer;
+    border: none;
+    font-weight: 700;
+    transition: 0.2s;
+}
+
+button:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+}
+
+.connect-button {
+    background: #b7f34a;
+    color: #101214;
+    padding: 16px 24px;
+    border-radius: 8px;
+}
+
+button:not(:disabled):hover {
+    filter: brightness(1.12);
+    transform: translateY(-1px);
+}
+
+.dashboard {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 16px;
+}
+
+.card {
+    background: #1b1f22;
+    border: 1px solid #292e32;
+    border-radius: 14px;
+    padding: 27px;
+}
+
+.card-label {
+    color: #92999e;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1.5px;
+}
+
+.metric {
+    display: flex;
+    align-items: baseline;
+    gap: 9px;
+    margin: 20px 0 8px;
+}
+
+.metric span {
+    font-size: 54px;
+    font-weight: 700;
+    letter-spacing: -3px;
+}
+
+.metric small {
+    font-size: 16px;
+    color: #b7f34a;
+    font-weight: 700;
+}
+
+.card-description {
+    font-size: 12px;
+    color: #858c91;
+}
+
+.target-control {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 19px 0;
+}
+
+.target-control button {
+    width: 39px;
+    height: 39px;
+    background: #30363a;
+    color: white;
+    border-radius: 7px;
+    font-size: 22px;
+}
+
+.target-control input {
+    width: 100px;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: white;
+    font-size: 40px;
+    font-weight: 700;
+    text-align: center;
+}
+
+.target-control span {
+    color: #b7f34a;
+    font-weight: 700;
+}
+
+.set-button {
+    background: #30363a;
+    color: white;
+    padding: 12px 20px;
+    border-radius: 7px;
+}
+
+.controls-card { margin-top: 18px; }
+
+.section-heading {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+
+h2 {
+    font-size: 25px;
+    margin-top: 7px;
+}
+
+.activity-status {
+    color: #b7f34a;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1px;
+}
+
+.controls {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    margin: 30px 0;
+}
+
+.controls button {
+    padding: 16px 8px;
+    border-radius: 8px;
+    background: #30363a;
+    color: white;
+}
+
+.controls .start-button {
+    background: #b7f34a;
+    color: #101214;
+}
+
+.controls .stop-button { background: #632d32; }
+
+.session-info {
+    display: flex;
+    justify-content: space-between;
+    border-top: 1px solid #30363a;
+    padding-top: 23px;
+}
+
+.session-info h3 {
+    margin-top: 9px;
+    font-size: 21px;
+}
+
+.notice {
+    margin-top: 20px;
+    padding: 18px;
+    border: 1px solid #3d4530;
+    border-radius: 10px;
+    background: #20251a;
+}
+
+.notice strong {
+    color: #b7f34a;
+    font-size: 13px;
+}
+
+.notice p {
+    color: #aaa;
+    font-size: 12px;
+    margin-top: 7px;
+    line-height: 1.6;
+}
+
+footer {
+    color: #62696e;
+    font-size: 10px;
+    letter-spacing: 1.5px;
+    text-align: center;
+    margin-top: 50px;
+}
+
+.workout-builder { margin-top: 24px; }
+
+.workout-name { margin: 24px 0; }
+
+.workout-name label {
+    display: block;
+    font-size: 11px;
+    color: #999;
+    margin-bottom: 8px;
+    letter-spacing: 1px;
+}
+
+.workout-name input,
+.interval-input {
+    width: 100%;
+    padding: 12px;
+    border: 1px solid #333;
+    border-radius: 8px;
+    background: #171717;
+    color: white;
+    font-size: 16px;
+    box-sizing: border-box;
+}
+
+.interval-heading {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 12px;
+}
+
+.interval-heading h3,
+.saved-workouts h3 { margin: 0; }
+
+.interval-heading span {
+    color: #999;
+    font-size: 13px;
+}
+
+.interval-card {
+    background: #171717;
+    border: 1px solid #333;
+    border-radius: 10px;
+    padding: 16px;
+    margin-bottom: 12px;
+}
+
+.interval-card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 14px;
+}
+
+.interval-fields {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+}
+
+.interval-fields label {
+    display: block;
+    font-size: 11px;
+    color: #999;
+    margin-bottom: 7px;
+}
+
+.interval-input { margin-bottom: 8px; }
+
+.remove-interval {
+    background: transparent;
+    border: 1px solid #555;
+    color: #ff7777;
+    border-radius: 6px;
+    padding: 6px 10px;
+    cursor: pointer;
+}
+
+.workout-summary {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 24px;
+    padding: 18px 0;
+    border-top: 1px solid #333;
+}
+
+.workout-summary h3 { margin-top: 8px; }
+.workout-actions { margin-top: 12px; }
+.workout-actions button { width: 100%; }
+
+.saved-workouts {
+    border-top: 1px solid #333;
+    margin-top: 24px;
+    padding-top: 20px;
+}
+
+.saved-workout-item {
+    background: #171717;
+    border: 1px solid #333;
+    border-radius: 8px;
+    padding: 14px;
+    margin-top: 12px;
+}
+
+.saved-workout-item p {
+    color: #999;
+    font-size: 13px;
+}
+
+.saved-workout-buttons {
+    display: flex;
+    gap: 8px;
+    margin-top: 12px;
+}
+
+.saved-workout-buttons button {
+    flex: 1;
+    padding: 10px;
+}
+
+.manual-controls {
+    display: flex;
+    gap: 8px;
+    margin-top: 16px;
+}
+
+.manual-controls button {
+    flex: 1;
+    min-width: 0;
+}
+
+.workout-progress-track {
+    width: 100%;
+    height: 8px;
+    background: #333;
+    border-radius: 10px;
+    overflow: hidden;
+    margin: 12px 0 20px;
+}
+
+#workoutProgressBar {
+    width: 0%;
+    height: 100%;
+    background: #b7f34a;
+    transition: width 0.3s ease;
+}
+
+.workout-interval {
+    background: #171717;
+    border: 1px solid #333;
+    border-radius: 10px;
+    padding: 16px;
+    margin-bottom: 10px;
+}
+
+.workout-interval.active { border-color: #b7f34a; }
+.workout-interval.completed { opacity: 0.55; }
+
+.interval-statistics {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 12px;
+    margin-top: 12px;
+}
+
+.interval-statistics small {
+    display: block;
+    color: #999;
+    font-size: 11px;
+    margin-bottom: 5px;
+}
+
+.interval-statistics strong { font-size: 20px; }
+
+/* ==========================================
+   PACE POLISH — SAVED WORKOUTS & EDITABLE FIELDS
+   Styling only: no workout or trainer logic changed.
+========================================== */
+
+:root {
+    --pace-lime: #b7f34a;
+    --pace-panel: #202529;
+    --pace-panel-deep: #171c1f;
+    --pace-border: #343c41;
+    --pace-muted: #929ba1;
+}
+
+input {
+    font-family: inherit;
+}
+
+input:focus-visible,
+button:focus-visible {
+    outline: 2px solid var(--pace-lime);
+    outline-offset: 3px;
+}
+
+/* Saved workout cards */
+#savedWorkoutList {
+    display: grid;
+    gap: 12px;
+    margin-top: 16px;
+}
+
+#savedWorkoutList > p {
+    color: var(--pace-muted);
+    font-size: 13px;
+    padding: 16px 0 4px;
+}
+
+.saved-workout {
+    padding: 19px;
+    border: 1px solid var(--pace-border);
+    border-radius: 13px;
+    background: linear-gradient(145deg, #22292d, #191e21);
+    transition: border-color 0.2s ease, background 0.2s ease, transform 0.2s ease;
+}
+
+.saved-workout:hover {
+    border-color: #59664a;
+    background: linear-gradient(145deg, #262e31, #1b2124);
+}
+
+.saved-workout h4 {
+    color: #f4f6f2;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.3px;
+    margin-bottom: 7px;
+}
+
+.saved-workout p {
+    color: #9ba4a8;
+    font-size: 12px;
+    line-height: 1.5;
+}
+
+.saved-workout-actions {
+    display: grid;
+    grid-template-columns: 1.35fr 0.8fr 0.8fr;
+    gap: 9px;
+    margin-top: 17px;
+}
+
+.saved-workout-actions button {
+    min-height: 40px;
+    padding: 10px 13px;
+    border-radius: 8px;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.7px;
+}
+
+.saved-workout-actions .start-button {
+    background: var(--pace-lime);
+    color: #11150d;
+    box-shadow: 0 4px 14px rgba(183, 243, 74, 0.10);
+}
+
+.saved-workout-actions button[data-action="load"] {
+    color: #e7ece8;
+    background: #343d42;
+    border: 1px solid #465158;
+}
+
+.saved-workout-actions .stop-button {
+    color: #ffb1b1;
+    background: rgba(139, 55, 61, 0.22);
+    border: 1px solid rgba(205, 91, 98, 0.35);
+}
+
+.saved-workout-actions button:hover:not(:disabled) {
+    transform: translateY(-2px);
+    filter: brightness(1.12);
+}
+
+/* Workout builder interval rows */
+#intervalList {
+    display: grid;
+    gap: 11px;
+}
+
+#intervalList .workout-interval {
+    background: #191f22;
+    border-color: #303a3f;
+    padding: 17px;
+}
+
+.interval-inputs {
+    display: grid;
+    grid-template-columns: 1fr 1fr auto;
+    align-items: end;
+    gap: 12px;
+}
+
+.interval-inputs label,
+.structured-target-label,
+.structured-duration-label {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    color: #9da7ac;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.9px;
+}
+
+.interval-inputs input,
+.structured-target-watts,
+.structured-duration-minutes {
+    width: 100%;
+    min-width: 0;
+    height: 44px;
+    padding: 0 13px;
+    border: 1px solid #3b464b;
+    border-radius: 9px;
+    outline: none;
+    background: #111719;
+    color: #f4f7f2;
+    font-family: inherit;
+    font-size: 16px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    transition: border-color 0.18s ease, box-shadow 0.18s ease, background 0.18s ease;
+}
+
+.interval-inputs input:focus,
+.structured-target-watts:focus,
+.structured-duration-minutes:focus {
+    border-color: var(--pace-lime);
+    background: #151d18;
+    box-shadow: 0 0 0 3px rgba(183, 243, 74, 0.10);
+}
+
+.remove-interval-button {
+    height: 44px;
+    padding: 0 13px;
+    border: 1px solid rgba(205, 91, 98, 0.35);
+    border-radius: 9px;
+    background: rgba(139, 55, 61, 0.17);
+    color: #ffaaaa;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.6px;
+}
+
+/* Structured workout player */
+.structured-workout-heading {
+    margin: 22px 0 14px;
+    color: #f4f6f2;
+    font-size: 19px;
+    letter-spacing: -0.4px;
+}
+
+#workoutIntervalDisplay > .interval-statistics {
+    margin: 0 0 16px;
+    padding: 15px 17px;
+    border: 1px solid #303a3f;
+    border-radius: 12px;
+    background: #171d20;
+}
+
+#workoutIntervalDisplay .workout-interval {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: end;
+    gap: 14px;
+    padding: 17px;
+    border: 1px solid #343d42;
+    border-radius: 12px;
+    background: linear-gradient(145deg, #20272b, #181e21);
+    margin-bottom: 11px;
+    transition: border-color 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
+}
+
+#workoutIntervalDisplay .workout-interval h4 {
+    grid-column: 1 / -1;
+    color: #e9eee9;
+    font-size: 14px;
+    font-weight: 800;
+    letter-spacing: 0.3px;
+    margin-bottom: -2px;
+}
+
+#workoutIntervalDisplay .workout-interval.active {
+    border-color: var(--pace-lime);
+    background: linear-gradient(145deg, #283126, #1b241d);
+    box-shadow: inset 3px 0 0 var(--pace-lime), 0 5px 20px rgba(0, 0, 0, 0.12);
+}
+
+#workoutIntervalDisplay .workout-interval.active h4 {
+    color: var(--pace-lime);
+}
+
+#workoutIntervalDisplay .workout-interval.completed {
+    opacity: 0.62;
+}
+
+.structured-interval-time {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-height: 44px;
+    justify-content: center;
+    padding: 9px 12px;
+    border: 1px solid #354047;
+    border-radius: 9px;
+    background: rgba(10, 14, 16, 0.35);
+}
+
+.structured-interval-time small {
+    color: #929da2;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.8px;
+}
+
+.structured-interval-time strong {
+    color: #f1f5ef;
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+}
+
+#workoutIntervalDisplay .interval-statistics {
+    grid-column: 1 / -1;
+    margin-top: 0;
+    padding-top: 12px;
+    border-top: 1px solid rgba(135, 150, 155, 0.15);
+}
+
+#workoutIntervalDisplay .interval-statistics small {
+    color: #929da2;
+    font-size: 9px;
+    font-weight: 800;
+    letter-spacing: 0.7px;
+}
+
+#workoutIntervalDisplay .interval-statistics strong {
+    color: #f2f5ef;
+    font-size: 18px;
+    font-variant-numeric: tabular-nums;
+}
+
+#workoutIntervalDisplay .overall-statistics strong {
+    color: var(--pace-lime);
+}
+
+/* Slightly more consistent button treatment */
+.start-button,
+.stop-button,
+#addIntervalButton,
+#saveWorkoutButton,
+.controls button,
+.manual-controls button {
+    border-radius: 9px;
+}
+
+#addIntervalButton {
+    margin-top: 3px;
+    border: 1px solid #465158;
+    background: #2b3439;
+    color: #e8eee8;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+#saveWorkoutButton {
+    min-height: 48px;
+    letter-spacing: 0.8px;
+    box-shadow: 0 5px 18px rgba(183, 243, 74, 0.09);
+}
+
+/* Responsive layout */
+@media (max-width: 650px) {
+    .app { padding: 20px 15px; }
+
+    .welcome {
+        flex-direction: column;
+        align-items: flex-start;
+        margin: 45px 0 30px;
+    }
+
+    .dashboard { grid-template-columns: 1fr; }
+    .controls { grid-template-columns: repeat(2, 1fr); }
+    .card { padding: 21px; }
+    .metric span { font-size: 46px; }
+    .target-control input { width: 90px; }
+
+    .interval-inputs {
+        grid-template-columns: 1fr 1fr;
+    }
+
+    .remove-interval-button {
+        grid-column: 1 / -1;
+        width: 100%;
+    }
+
+    .saved-workout-actions {
+        grid-template-columns: 1fr 1fr;
+    }
+
+    .saved-workout-actions .start-button {
+        grid-column: 1 / -1;
+    }
+
+    #workoutIntervalDisplay .workout-interval {
+        gap: 12px;
+        padding: 14px;
+    }
+}
+
+@media (max-width: 390px) {
+    .interval-inputs,
+    #workoutIntervalDisplay .workout-interval {
+        grid-template-columns: 1fr;
+    }
+
+    #workoutIntervalDisplay .workout-interval h4,
+    #workoutIntervalDisplay .interval-statistics {
+        grid-column: 1;
+    }
+
+    .saved-workout-actions {
+        grid-template-columns: 1fr;
+    }
+
+    .saved-workout-actions .start-button {
+        grid-column: 1;
+    }
+}
