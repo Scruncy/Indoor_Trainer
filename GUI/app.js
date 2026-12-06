@@ -1011,6 +1011,101 @@ function getWorkoutOverallAverages(workout) {
 }
 
 
+function getStructuredIntervalElapsedSeconds(workout, index) {
+    const interval = workout.intervals[index];
+
+    if (!interval) {
+        return 0;
+    }
+
+    if (workout.completed) {
+        return interval.durationSeconds;
+    }
+
+    // Intervals before the current one have been completed.
+    if (activeStructuredWorkout === workout && index < structuredIntervalIndex) {
+        return interval.durationSeconds;
+    }
+
+    // Future intervals have not started yet.
+    if (activeStructuredWorkout !== workout || index > structuredIntervalIndex) {
+        return 0;
+    }
+
+    const totalDurationMs = interval.durationSeconds * 1000;
+
+    if (structuredWorkoutRunning && structuredIntervalStartedAt !== null) {
+        return Math.min(
+            interval.durationSeconds,
+            Math.max(
+                0,
+                (totalDurationMs - structuredIntervalRemainingMs +
+                    (Date.now() - structuredIntervalStartedAt)) / 1000
+            )
+        );
+    }
+
+    // The current interval is paused.
+    return Math.min(
+        interval.durationSeconds,
+        Math.max(0, (totalDurationMs - structuredIntervalRemainingMs) / 1000)
+    );
+}
+
+
+async function handleStructuredDurationChange(input, interval, index, workout) {
+    const minutes = Number(input.value);
+
+    if (
+        !Number.isFinite(minutes) ||
+        minutes < 0.1 ||
+        minutes > 240
+    ) {
+        input.value = (interval.durationSeconds / 60).toFixed(1);
+        showError("Interval duration must be between 0.1 and 240 minutes.");
+        return;
+    }
+
+    const newDurationSeconds = Math.round(minutes * 60);
+    const oldDurationSeconds = interval.durationSeconds;
+
+    if (newDurationSeconds === oldDurationSeconds) {
+        input.value = (interval.durationSeconds / 60).toFixed(1);
+        return;
+    }
+
+    // If this is the current interval, preserve the time already elapsed and
+    // adjust only the remaining time to match the newly entered total.
+    if (activeStructuredWorkout === workout && index === structuredIntervalIndex) {
+        let elapsedMs = oldDurationSeconds * 1000 - structuredIntervalRemainingMs;
+
+        if (structuredWorkoutRunning && structuredIntervalStartedAt !== null) {
+            elapsedMs += Date.now() - structuredIntervalStartedAt;
+        }
+
+        elapsedMs = Math.max(0, elapsedMs);
+        interval.durationSeconds = newDurationSeconds;
+        structuredIntervalRemainingMs = Math.max(
+            0,
+            newDurationSeconds * 1000 - elapsedMs
+        );
+
+        if (structuredWorkoutRunning) {
+            structuredIntervalStartedAt = Date.now();
+        }
+    } else {
+        interval.durationSeconds = newDurationSeconds;
+    }
+
+    input.value = (interval.durationSeconds / 60).toFixed(1);
+    renderStructuredWorkout();
+    console.log(
+        "Interval", index + 1,
+        "duration updated to", interval.durationSeconds, "seconds."
+    );
+}
+
+
 async function handleStructuredTargetPowerChange(input, interval, index, workout) {
     const newWatts = Number(input.value);
 
@@ -1160,6 +1255,38 @@ function renderStructuredWorkout() {
             targetLabel.appendChild(targetInput);
             card.appendChild(targetLabel);
 
+            const durationLabel = document.createElement("label");
+            durationLabel.className = "structured-duration-label";
+            durationLabel.textContent = "DURATION (MIN)";
+
+            const durationInput = document.createElement("input");
+            durationInput.type = "number";
+            durationInput.className = "structured-duration-minutes";
+            durationInput.min = "0.1";
+            durationInput.max = "240";
+            durationInput.step = "0.1";
+            durationInput.value = (interval.durationSeconds / 60).toFixed(1);
+            durationInput.setAttribute("aria-label", "Duration in minutes for interval " + (index + 1));
+            durationInput.addEventListener("change", () => {
+                handleStructuredDurationChange(
+                    durationInput,
+                    interval,
+                    index,
+                    workout
+                );
+            });
+            durationLabel.appendChild(durationInput);
+            card.appendChild(durationLabel);
+
+            const intervalTime = document.createElement("div");
+            intervalTime.className = "structured-interval-time";
+            const intervalTimeLabel = document.createElement("small");
+            intervalTimeLabel.textContent = "TIME ELAPSED / TOTAL";
+            const intervalTimeValue = document.createElement("strong");
+            intervalTime.appendChild(intervalTimeLabel);
+            intervalTime.appendChild(intervalTimeValue);
+            card.appendChild(intervalTime);
+
             const statistics = document.createElement("div");
             statistics.className = "interval-statistics";
 
@@ -1227,6 +1354,20 @@ function renderStructuredWorkout() {
         if (document.activeElement !== targetInput) {
             targetInput.value = interval.watts;
         }
+
+        const durationInput = card.querySelector(".structured-duration-minutes");
+        if (document.activeElement !== durationInput) {
+            durationInput.value = (interval.durationSeconds / 60).toFixed(1);
+        }
+
+        const intervalElapsed = getStructuredIntervalElapsedSeconds(workout, index);
+        const intervalTimeValue = card.querySelector(
+            ".structured-interval-time strong"
+        );
+        intervalTimeValue.textContent =
+            formatShortTime(intervalElapsed) +
+            " / " +
+            formatShortTime(interval.durationSeconds);
 
         const values = card.querySelectorAll(".interval-statistics strong");
         values[0].textContent = stats
