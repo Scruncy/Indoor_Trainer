@@ -1,0 +1,229 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>PACE - Indoor Cycling</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+
+<div class="app">
+
+    <header>
+        <div class="logo">PACE<span>.</span></div>
+        <div class="connection">
+            <span class="status-dot"></span>
+            <span id="connectionStatus">NOT CONNECTED</span>
+        </div>
+    </header>
+
+    <main>
+
+        <section class="welcome">
+            <div>
+                <p class="eyebrow">INDOOR CYCLING PLATFORM</p>
+                <h1>Your ride.<br><span>Your pace.</span></h1>
+                <p class="subtitle">Your personal smart trainer dashboard.</p>
+            </div>
+
+            <button class="connect-button" id="connectButton">
+                Connect trainer
+            </button>
+        </section>
+
+        <section class="dashboard">
+
+            <div class="card power-card">
+                <p class="card-label">CURRENT POWER</p>
+                <div class="metric">
+                    <span id="currentPower">---</span>
+                    <small>W</small>
+                </div>
+                <p class="card-description">Live trainer power</p>
+            </div>
+
+
+            <div class="card target-card">
+                <p class="card-label">TARGET POWER</p>
+
+                <div class="target-control">
+                    <button id="decreaseButton">−</button>
+                    <input
+                        type="number"
+                        id="targetWatts"
+                        value="150"
+                        min="0"
+                        max="2000"
+                    >
+                    <span>W</span>
+                    <button id="increaseButton">+</button>
+                </div>
+
+                <div class="manual-controls">
+                    <button class="set-button" id="setTargetButton">
+                        Set target
+                    </button>
+
+                    <button class="start-button" id="manualStartButton">
+                        START
+                    </button>
+
+                    <button class="stop-button" id="manualStopButton">
+                        STOP
+                    </button>
+                </div>
+            </div>
+
+
+            <div class="card">
+                <p class="card-label">CADENCE</p>
+                <div class="metric">
+                    <span id="cadence">---</span>
+                    <small>RPM</small>
+                </div>
+            </div>
+
+            <div class="card">
+                <p class="card-label">HEART RATE</p>
+                <div class="metric">
+                    <span id="heartRate">---</span>
+                    <small>BPM</small>
+                </div>
+            </div>
+
+        </section>
+
+
+        <section class="card controls-card">
+
+            <div class="section-heading">
+                <div>
+                    <p class="eyebrow">TRAINING SESSION</p>
+                    <h2>Workout</h2>
+                </div>
+
+                <div id="activityStatus" class="activity-status">
+                    READY
+                </div>
+            </div>
+
+            <div class="session-info">
+                <div>
+                    <p class="card-label">SESSION TIME</p>
+                    <h3 id="sessionTime">00:00:00</h3>
+                </div>
+
+                <div>
+                    <p class="card-label">WORKOUT PROGRESS</p>
+                    <h3 id="workoutProgress">0%</h3>
+                </div>
+            </div>
+
+            <div class="workout-progress-track">
+                <div id="workoutProgressBar"></div>
+            </div>
+
+            <div id="workoutIntervalDisplay">
+                <p class="card-description">
+                    Choose a saved workout to get started.
+                </p>
+            </div>
+
+            <div class="controls">
+                <button id="pauseButton" disabled>
+                    PAUSE
+                </button>
+
+                <button id="resumeButton" disabled>
+                    RESUME
+                </button>
+
+                <button id="stopButton" class="stop-button" disabled>
+                    STOP
+                </button>
+            </div>
+
+        </section>
+
+
+
+        <!-- CUSTOM WORKOUT BUILDER -->
+        <section class="card workout-builder">
+
+            <div class="section-heading">
+                <div>
+                    <p class="eyebrow">CREATE YOUR SESSION</p>
+                    <h2>Custom workout</h2>
+                </div>
+            </div>
+
+            <div class="workout-name">
+                <label for="workoutName">WORKOUT NAME</label>
+                <input
+                    type="text"
+                    id="workoutName"
+                    placeholder="e.g. Morning intervals"
+                >
+            </div>
+
+            <div class="interval-heading">
+                <h3>Intervals</h3>
+                <span id="intervalCount">0 intervals</span>
+            </div>
+
+            <div id="intervalList"></div>
+
+            <button id="addIntervalButton" class="set-button">
+                + Add interval
+            </button>
+
+            <div class="workout-summary">
+                <div>
+                    <p class="card-label">TOTAL DURATION</p>
+                    <h3 id="workoutDuration">00:00</h3>
+                </div>
+                <div>
+                    <p class="card-label">TOTAL INTERVALS</p>
+                    <h3 id="workoutTotalIntervals">0</h3>
+                </div>
+            </div>
+
+            <div class="workout-actions">
+                <button id="saveWorkoutButton" class="start-button">
+                    SAVE WORKOUT
+                </button>
+            </div>
+
+            <div class="saved-workouts">
+                <h3>My saved workouts</h3>
+                <div id="savedWorkoutList">
+                    <p>No saved workouts yet.</p>
+                </div>
+            </div>
+
+        </section>
+        <!-- END CUSTOM WORKOUT BUILDER -->
+
+
+        <div class="notice">
+            <strong>Website preview</strong>
+            <p>
+                This is the initial interface. Bluetooth connection and
+                actual trainer control will be implemented next.
+            </p>
+        </div>
+
+    </main>
+
+    <footer>
+        PACE INDOOR CYCLING · YOUR TRAINING, YOUR WAY
+    </footer>
+
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1468 @@
+// ============================================================
+// PACE - Indoor Cycling
+// Complete app.js
+// ============================================================
+
+
+// ------------------------------------------------------------
+// 1. GLOBAL VARIABLES
+// These must be declared before any functions use them.
+// ------------------------------------------------------------
+
+let trainerDevice = null;
+let trainerServer = null;
+let trainerControlPoint = null;
+let trainerControlled = false;
+
+let pendingControlResolve = null;
+let pendingControlReject = null;
+let pendingControlTimeout = null;
+
+let workoutState = "ready";
+let manualERGActive = false;
+
+let activeStructuredWorkout = null;
+let displayedStructuredWorkout = null;
+
+let structuredIntervalIndex = 0;
+let structuredIntervalStartedAt = null;
+let structuredIntervalRemainingMs = 0;
+let structuredWorkoutRunning = false;
+let advancingInterval = false;
+
+let sessionElapsedBeforePause = 0;
+let sessionStartedAt = null;
+
+let ticker = null;
+
+let savedWorkouts = [];
+
+const STORAGE_KEY = "paceSavedWorkouts";
+
+
+// ------------------------------------------------------------
+// 2. BLUETOOTH UUIDS
+// ------------------------------------------------------------
+
+const FTMS_SERVICE = "00001826-0000-1000-8000-00805f9b34fb";
+
+const INDOOR_BIKE_DATA =
+    "00002ad2-0000-1000-8000-00805f9b34fb";
+
+const FITNESS_MACHINE_CONTROL_POINT =
+    "00002ad9-0000-1000-8000-00805f9b34fb";
+
+
+// ------------------------------------------------------------
+// 3. HTML ELEMENTS
+// ------------------------------------------------------------
+
+const connectButton = document.getElementById("connectButton");
+const connectionStatus = document.getElementById("connectionStatus");
+
+const currentPowerDisplay = document.getElementById("currentPower");
+const cadenceDisplay = document.getElementById("cadence");
+const heartRateDisplay = document.getElementById("heartRate");
+
+const targetWattsInput = document.getElementById("targetWatts");
+const decreaseButton = document.getElementById("decreaseButton");
+const increaseButton = document.getElementById("increaseButton");
+const setTargetButton = document.getElementById("setTargetButton");
+
+const manualStartButton = document.getElementById("manualStartButton");
+const manualStopButton = document.getElementById("manualStopButton");
+
+const activityStatus = document.getElementById("activityStatus");
+const sessionTimeDisplay = document.getElementById("sessionTime");
+
+const workoutProgressDisplay = document.getElementById("workoutProgress");
+const workoutProgressBar = document.getElementById("workoutProgressBar");
+const workoutIntervalDisplay =
+    document.getElementById("workoutIntervalDisplay");
+
+const pauseButton = document.getElementById("pauseButton");
+const resumeButton = document.getElementById("resumeButton");
+const stopButton = document.getElementById("stopButton");
+
+const workoutNameInput = document.getElementById("workoutName");
+const intervalCountDisplay = document.getElementById("intervalCount");
+const intervalList = document.getElementById("intervalList");
+
+const addIntervalButton = document.getElementById("addIntervalButton");
+const workoutDurationDisplay = document.getElementById("workoutDuration");
+const workoutTotalIntervalsDisplay =
+    document.getElementById("workoutTotalIntervals");
+
+const saveWorkoutButton = document.getElementById("saveWorkoutButton");
+const savedWorkoutList = document.getElementById("savedWorkoutList");
+
+
+// ------------------------------------------------------------
+// 4. GENERAL HELPERS
+// ------------------------------------------------------------
+
+function formatTime(totalSeconds) {
+    const seconds = Math.max(0, Math.floor(totalSeconds));
+
+    const hours = Math.floor(seconds / 3600);
+    const minutes = Math.floor((seconds % 3600) / 60);
+    const remainingSeconds = seconds % 60;
+
+    return [
+        String(hours).padStart(2, "0"),
+        String(minutes).padStart(2, "0"),
+        String(remainingSeconds).padStart(2, "0")
+    ].join(":");
+}
+
+
+function formatShortTime(totalSeconds) {
+    const seconds = Math.max(0, Math.floor(totalSeconds));
+
+    const minutes = Math.floor(seconds / 60);
+    const remainingSeconds = seconds % 60;
+
+    return (
+        String(minutes).padStart(2, "0") +
+        ":" +
+        String(remainingSeconds).padStart(2, "0")
+    );
+}
+
+
+function getTargetWatts() {
+    const watts = Number(targetWattsInput.value);
+
+    if (!Number.isFinite(watts)) {
+        throw new Error("Please enter a valid target power.");
+    }
+
+    if (watts < 0 || watts > 2000) {
+        throw new Error("Target power must be between 0 and 2000 watts.");
+    }
+
+    return Math.round(watts);
+}
+
+
+function showError(message) {
+    console.error(message);
+    alert(message);
+}
+
+
+// ------------------------------------------------------------
+// 5. CONNECTION STATUS AND BUTTON STATES
+// ------------------------------------------------------------
+
+function setConnectionStatus(message) {
+    connectionStatus.textContent = message;
+    updateButtonStates();
+}
+
+
+function setWorkoutState(state) {
+    workoutState = state;
+
+    if (activityStatus) {
+        activityStatus.textContent = state.toUpperCase();
+    }
+
+    updateButtonStates();
+}
+
+
+function updateButtonStates() {
+    const connected = Boolean(
+        trainerServer &&
+        trainerServer.connected &&
+        trainerControlled
+    );
+
+    if (connectButton) {
+        connectButton.textContent = connected
+            ? "Trainer connected"
+            : "Connect trainer";
+    }
+
+    if (setTargetButton) {
+        setTargetButton.disabled = !connected;
+    }
+
+    if (manualStartButton) {
+        manualStartButton.disabled =
+            !connected ||
+            manualERGActive ||
+            Boolean(activeStructuredWorkout);
+    }
+
+    if (manualStopButton) {
+        manualStopButton.disabled =
+            !connected || !manualERGActive;
+    }
+
+    if (pauseButton) {
+        pauseButton.disabled =
+            !activeStructuredWorkout || !structuredWorkoutRunning;
+    }
+
+    if (resumeButton) {
+        resumeButton.disabled =
+            !activeStructuredWorkout || structuredWorkoutRunning;
+    }
+
+    if (stopButton) {
+        stopButton.disabled = !activeStructuredWorkout;
+    }
+}
+
+
+// ------------------------------------------------------------
+// 6. BLUETOOTH CONTROL POINT
+// ------------------------------------------------------------
+
+function handleControlPointResponse(event) {
+    const data = event.target.value;
+
+    if (data.byteLength < 3) {
+        return;
+    }
+
+    const responseCode = data.getUint8(0);
+    const requestedOpcode = data.getUint8(1);
+    const resultCode = data.getUint8(2);
+
+    if (responseCode !== 0x80) {
+        return;
+    }
+
+    if (!pendingControlResolve) {
+        return;
+    }
+
+    if (pendingControlTimeout) {
+        clearTimeout(pendingControlTimeout);
+        pendingControlTimeout = null;
+    }
+
+    const resolve = pendingControlResolve;
+    const reject = pendingControlReject;
+
+    pendingControlResolve = null;
+    pendingControlReject = null;
+
+    if (resultCode === 0x01) {
+        resolve(true);
+    } else {
+        reject(
+            new Error(
+                "Trainer rejected command. Response code: " +
+                resultCode +
+                " (command " +
+                requestedOpcode +
+                ")"
+            )
+        );
+    }
+}
+
+
+async function sendControlCommand(command) {
+    if (!trainerControlPoint) {
+        throw new Error("Trainer control point is not available.");
+    }
+
+    if (pendingControlResolve) {
+        throw new Error("Another trainer command is still being processed.");
+    }
+
+    return new Promise(async (resolve, reject) => {
+        pendingControlResolve = resolve;
+        pendingControlReject = reject;
+
+        pendingControlTimeout = setTimeout(() => {
+            pendingControlResolve = null;
+            pendingControlReject = null;
+            pendingControlTimeout = null;
+
+            reject(new Error("Trainer did not respond to the command."));
+        }, 5000);
+
+        try {
+            await trainerControlPoint.writeValue(
+                new Uint8Array(command)
+            );
+        } catch (error) {
+            clearTimeout(pendingControlTimeout);
+            pendingControlTimeout = null;
+
+            pendingControlResolve = null;
+            pendingControlReject = null;
+
+            reject(error);
+        }
+    });
+}
+
+
+async function requestTrainerControl() {
+    if (trainerControlled) {
+        return;
+    }
+
+    await sendControlCommand([0x00]);
+
+    trainerControlled = true;
+    updateButtonStates();
+
+    console.log("Trainer control acquired.");
+}
+
+
+async function setTrainerPower(watts) {
+    await requestTrainerControl();
+
+    const buffer = new ArrayBuffer(2);
+    const view = new DataView(buffer);
+
+    view.setInt16(0, watts, true);
+
+    const bytes = new Uint8Array(3);
+    bytes[0] = 0x05;
+    bytes[1] = buffer ? view.getUint8(0) : 0;
+    bytes[2] = view.getUint8(1);
+
+    await sendControlCommand(bytes);
+
+    console.log("Target power set to", watts, "W.");
+}
+
+
+async function startTrainer() {
+    await requestTrainerControl();
+    await sendControlCommand([0x07]);
+}
+
+
+async function pauseTrainer() {
+    await sendControlCommand([0x08, 0x02]);
+}
+
+
+async function stopTrainer() {
+    await sendControlCommand([0x08, 0x01]);
+}
+
+
+// ------------------------------------------------------------
+// 7. BLUETOOTH CONNECTION
+// ------------------------------------------------------------
+
+async function connectTrainer() {
+    try {
+        if (!navigator.bluetooth) {
+            throw new Error(
+                "Web Bluetooth is not available. Please use Chrome or Edge on a supported device."
+            );
+        }
+
+        connectButton.disabled = true;
+        connectionStatus.textContent = "CONNECTING...";
+
+        trainerDevice = await navigator.bluetooth.requestDevice({
+            filters: [
+                { services: [FTMS_SERVICE] }
+            ],
+            optionalServices: [
+                "00001818-0000-1000-8000-00805f9b34fb",
+                "0000180d-0000-1000-8000-00805f9b34fb"
+            ]
+        });
+
+        trainerDevice.addEventListener(
+            "gattserverdisconnected",
+            handleDisconnect
+        );
+
+        trainerServer = await trainerDevice.gatt.connect();
+
+        const ftmsService =
+            await trainerServer.getPrimaryService(FTMS_SERVICE);
+
+        const bikeDataCharacteristic =
+            await ftmsService.getCharacteristic(INDOOR_BIKE_DATA);
+
+        trainerControlPoint =
+            await ftmsService.getCharacteristic(
+                FITNESS_MACHINE_CONTROL_POINT
+            );
+
+        trainerControlPoint.addEventListener(
+            "characteristicvaluechanged",
+            handleControlPointResponse
+        );
+
+        await trainerControlPoint.startNotifications();
+
+        bikeDataCharacteristic.addEventListener(
+            "characteristicvaluechanged",
+            decodeBikeData
+        );
+
+        await bikeDataCharacteristic.startNotifications();
+
+        trainerControlled = false;
+
+        await requestTrainerControl();
+
+        setConnectionStatus("CONNECTED");
+
+        console.log("Connected to:", trainerDevice.name);
+
+    } catch (error) {
+        console.error("Bluetooth error:", error);
+
+        setConnectionStatus("NOT CONNECTED");
+
+        if (trainerDevice && trainerDevice.gatt.connected) {
+            trainerDevice.gatt.disconnect();
+        }
+
+        alert("Could not connect to trainer: " + error.message);
+
+    } finally {
+        connectButton.disabled = false;
+        updateButtonStates();
+    }
+}
+
+
+function handleDisconnect() {
+    console.log("Trainer disconnected.");
+
+    trainerServer = null;
+    trainerControlPoint = null;
+    trainerControlled = false;
+
+    manualERGActive = false;
+    activeStructuredWorkout = null;
+    displayedStructuredWorkout = null;
+    structuredWorkoutRunning = false;
+
+    sessionStartedAt = null;
+    sessionElapsedBeforePause = 0;
+
+    currentPowerDisplay.textContent = "---";
+    cadenceDisplay.textContent = "---";
+
+    setConnectionStatus("NOT CONNECTED");
+    setWorkoutState("ready");
+
+    renderStructuredWorkout();
+}
+
+
+// ------------------------------------------------------------
+// 8. LIVE BIKE DATA
+// ------------------------------------------------------------
+
+function decodeBikeData(event) {
+    const data = event.target.value;
+
+    const flags = data.getUint16(0, true);
+    let offset = 2;
+
+    // Instantaneous speed: bit 0 = 0 means present.
+    if (!(flags & (1 << 0))) {
+        offset += 2;
+    }
+
+    // Average speed.
+    if (flags & (1 << 1)) {
+        offset += 2;
+    }
+
+    // Instantaneous cadence.
+    if (flags & (1 << 2)) {
+        const cadence = data.getUint16(offset, true) / 2;
+
+        cadenceDisplay.textContent = cadence.toFixed(0);
+
+        if (activeStructuredWorkout && structuredWorkoutRunning) {
+            const stats =
+                activeStructuredWorkout.intervalStats[structuredIntervalIndex];
+
+            if (stats) {
+                stats.cadenceSum += cadence;
+                stats.cadenceSamples++;
+            }
+        }
+
+        offset += 2;
+    }
+
+    // Average cadence.
+    if (flags & (1 << 3)) {
+        offset += 2;
+    }
+
+    // Total distance.
+    if (flags & (1 << 4)) {
+        offset += 3;
+    }
+
+    // Resistance level.
+    if (flags & (1 << 5)) {
+        offset += 2;
+    }
+
+    // Instantaneous power.
+    if (flags & (1 << 6)) {
+        const power = data.getInt16(offset, true);
+
+        currentPowerDisplay.textContent = power;
+
+        if (activeStructuredWorkout && structuredWorkoutRunning) {
+            const stats =
+                activeStructuredWorkout.intervalStats[structuredIntervalIndex];
+
+            if (stats) {
+                stats.powerSum += power;
+                stats.powerSamples++;
+            }
+        }
+
+        offset += 2;
+    }
+
+    renderStructuredWorkout();
+}
+
+
+// ------------------------------------------------------------
+// 9. MANUAL ERG MODE
+// ------------------------------------------------------------
+
+async function applyTargetPower() {
+    try {
+        if (!trainerControlled) {
+            throw new Error("Please connect your trainer first.");
+        }
+
+        const watts = getTargetWatts();
+
+        await setTrainerPower(watts);
+
+        console.log("Manual target applied:", watts, "W.");
+
+    } catch (error) {
+        showError(error.message);
+    }
+}
+
+
+async function startManualERG() {
+    try {
+        if (!trainerControlled) {
+            throw new Error("Please connect your trainer first.");
+        }
+
+        if (activeStructuredWorkout) {
+            throw new Error("Stop the structured workout first.");
+        }
+
+        const watts = getTargetWatts();
+
+        await setTrainerPower(watts);
+        await startTrainer();
+
+        manualERGActive = true;
+
+        sessionElapsedBeforePause = 0;
+        sessionStartedAt = Date.now();
+
+        setWorkoutState("running");
+
+        console.log("Manual ERG started.");
+
+    } catch (error) {
+        showError(error.message);
+    }
+}
+
+
+async function stopManualERG() {
+    try {
+        if (!manualERGActive) {
+            return;
+        }
+
+        await stopTrainer();
+
+        manualERGActive = false;
+        sessionStartedAt = null;
+
+        setWorkoutState("ready");
+
+        console.log("Manual ERG stopped.");
+
+    } catch (error) {
+        showError(error.message);
+    }
+}
+
+
+// ------------------------------------------------------------
+// 10. SESSION TIMER
+// ------------------------------------------------------------
+
+function getSessionElapsedSeconds() {
+    let elapsed = sessionElapsedBeforePause;
+
+    if (sessionStartedAt !== null) {
+        elapsed += (Date.now() - sessionStartedAt) / 1000;
+    }
+
+    return elapsed;
+}
+
+
+function updateSessionTimer() {
+    sessionTimeDisplay.textContent =
+        formatTime(getSessionElapsedSeconds());
+}
+
+
+// ------------------------------------------------------------
+// 11. CUSTOM WORKOUT BUILDER
+// ------------------------------------------------------------
+
+function createIntervalRow(durationMinutes = 5, watts = 150) {
+    const row = document.createElement("div");
+
+    row.className = "workout-interval";
+    row.innerHTML = `
+        <div class="interval-inputs">
+            <label>
+                DURATION (MIN)
+                <input
+                    type="number"
+                    class="interval-duration"
+                    min="0.1"
+                    max="240"
+                    step="0.1"
+                    value="${durationMinutes}"
+                >
+            </label>
+
+            <label>
+                TARGET POWER (W)
+                <input
+                    type="number"
+                    class="interval-watts"
+                    min="0"
+                    max="2000"
+                    step="1"
+                    value="${watts}"
+                >
+            </label>
+
+            <button type="button" class="remove-interval-button">
+                REMOVE
+            </button>
+        </div>
+    `;
+
+    intervalList.appendChild(row);
+
+    updateWorkoutSummary();
+}
+
+
+function getBuilderIntervals() {
+    const rows = intervalList.querySelectorAll(".workout-interval");
+
+    const intervals = [];
+
+    rows.forEach(row => {
+        const durationInput =
+            row.querySelector(".interval-duration");
+
+        const wattsInput =
+            row.querySelector(".interval-watts");
+
+        const durationMinutes = Number(durationInput.value);
+        const watts = Number(wattsInput.value);
+
+        if (
+            Number.isFinite(durationMinutes) &&
+            Number.isFinite(watts) &&
+            durationMinutes > 0 &&
+            durationMinutes <= 240 &&
+            watts >= 0 &&
+            watts <= 2000
+        ) {
+            intervals.push({
+                durationSeconds: Math.round(durationMinutes * 60),
+                watts: Math.round(watts)
+            });
+        }
+    });
+
+    return intervals;
+}
+
+
+function updateWorkoutSummary() {
+    const rows = intervalList.querySelectorAll(".workout-interval");
+    const intervals = getBuilderIntervals();
+
+    const totalSeconds = intervals.reduce(
+        (sum, interval) => sum + interval.durationSeconds,
+        0
+    );
+
+    intervalCountDisplay.textContent =
+        rows.length + (rows.length === 1 ? " interval" : " intervals");
+
+    workoutTotalIntervalsDisplay.textContent = rows.length;
+
+    workoutDurationDisplay.textContent =
+        formatShortTime(totalSeconds);
+}
+
+
+function handleIntervalListChange(event) {
+    if (
+        event.target.classList.contains("interval-duration") ||
+        event.target.classList.contains("interval-watts")
+    ) {
+        updateWorkoutSummary();
+    }
+}
+
+
+function handleIntervalListClick(event) {
+    if (event.target.classList.contains("remove-interval-button")) {
+        const row = event.target.closest(".workout-interval");
+
+        if (row) {
+            row.remove();
+            updateWorkoutSummary();
+        }
+    }
+}
+
+
+// ------------------------------------------------------------
+// 12. SAVE AND LOAD WORKOUTS
+// ------------------------------------------------------------
+
+function loadSavedWorkouts() {
+    try {
+        const stored = localStorage.getItem(STORAGE_KEY);
+        savedWorkouts = stored ? JSON.parse(stored) : [];
+
+        if (!Array.isArray(savedWorkouts)) {
+            savedWorkouts = [];
+        }
+
+    } catch (error) {
+        console.error("Could not load saved workouts:", error);
+        savedWorkouts = [];
+    }
+
+    renderSavedWorkouts();
+}
+
+
+function saveWorkoutsToStorage() {
+    localStorage.setItem(
+        STORAGE_KEY,
+        JSON.stringify(savedWorkouts)
+    );
+}
+
+
+function saveWorkout() {
+    const name = workoutNameInput.value.trim();
+    const intervals = getBuilderIntervals();
+
+    if (!name) {
+        alert("Please enter a workout name.");
+        return;
+    }
+
+    if (intervals.length === 0) {
+        alert("Please add at least one valid interval.");
+        return;
+    }
+
+    const workout = {
+        id: Date.now().toString(),
+        name,
+        intervals
+    };
+
+    savedWorkouts.push(workout);
+
+    saveWorkoutsToStorage();
+    renderSavedWorkouts();
+
+    alert("Workout saved successfully.");
+
+    workoutNameInput.value = "";
+}
+
+
+function renderSavedWorkouts() {
+    savedWorkoutList.innerHTML = "";
+
+    if (savedWorkouts.length === 0) {
+        const message = document.createElement("p");
+        message.textContent = "No saved workouts yet.";
+        savedWorkoutList.appendChild(message);
+        return;
+    }
+
+    savedWorkouts.forEach(workout => {
+        const card = document.createElement("div");
+        card.className = "saved-workout";
+
+        const title = document.createElement("h4");
+        title.textContent = workout.name;
+
+        const details = document.createElement("p");
+
+        const totalSeconds = workout.intervals.reduce(
+            (sum, interval) => sum + interval.durationSeconds,
+            0
+        );
+
+        details.textContent =
+            workout.intervals.length +
+            " intervals · " +
+            formatShortTime(totalSeconds);
+
+        const startButton = document.createElement("button");
+        startButton.textContent = "START WORKOUT";
+        startButton.className = "start-button";
+        startButton.dataset.action = "start";
+        startButton.dataset.id = workout.id;
+
+        const loadButton = document.createElement("button");
+        loadButton.textContent = "LOAD";
+        loadButton.dataset.action = "load";
+        loadButton.dataset.id = workout.id;
+
+        const deleteButton = document.createElement("button");
+        deleteButton.textContent = "DELETE";
+        deleteButton.className = "stop-button";
+        deleteButton.dataset.action = "delete";
+        deleteButton.dataset.id = workout.id;
+
+        const actions = document.createElement("div");
+        actions.className = "saved-workout-actions";
+
+        actions.appendChild(startButton);
+        actions.appendChild(loadButton);
+        actions.appendChild(deleteButton);
+
+        card.appendChild(title);
+        card.appendChild(details);
+        card.appendChild(actions);
+
+        savedWorkoutList.appendChild(card);
+    });
+}
+
+
+function handleSavedWorkoutClick(event) {
+    const button = event.target.closest("button[data-action]");
+
+    if (!button) {
+        return;
+    }
+
+    const id = button.dataset.id;
+    const action = button.dataset.action;
+
+    const workout = savedWorkouts.find(item => item.id === id);
+
+    if (!workout && action !== "delete") {
+        return;
+    }
+
+    if (action === "start") {
+        startStructuredWorkout(workout);
+    }
+
+    if (action === "load") {
+        loadWorkoutIntoBuilder(workout);
+    }
+
+    if (action === "delete") {
+        const confirmed = confirm("Delete this saved workout?");
+
+        if (confirmed) {
+            savedWorkouts = savedWorkouts.filter(
+                item => item.id !== id
+            );
+
+            saveWorkoutsToStorage();
+            renderSavedWorkouts();
+        }
+    }
+}
+
+
+function loadWorkoutIntoBuilder(workout) {
+    workoutNameInput.value = workout.name;
+    intervalList.innerHTML = "";
+
+    workout.intervals.forEach(interval => {
+        createIntervalRow(
+            interval.durationSeconds / 60,
+            interval.watts
+        );
+    });
+
+    updateWorkoutSummary();
+
+    window.scrollTo({
+        top: intervalList.getBoundingClientRect().top + window.scrollY,
+        behavior: "smooth"
+    });
+}
+
+
+// ------------------------------------------------------------
+// 13. STRUCTURED WORKOUT DISPLAY
+// ------------------------------------------------------------
+
+function getIntervalAverage(sum, samples) {
+    if (samples === 0) {
+        return "--";
+    }
+
+    return Math.round(sum / samples);
+}
+
+
+function getStructuredWorkoutElapsedSeconds() {
+    if (!activeStructuredWorkout) {
+        return 0;
+    }
+
+    let elapsed = 0;
+
+    for (
+        let i = 0;
+        i < structuredIntervalIndex;
+        i++
+    ) {
+        elapsed += activeStructuredWorkout.intervals[i].durationSeconds;
+    }
+
+    const currentInterval =
+        activeStructuredWorkout.intervals[structuredIntervalIndex];
+
+    if (currentInterval) {
+        const totalDurationMs =
+            currentInterval.durationSeconds * 1000;
+
+        let currentElapsedMs =
+            totalDurationMs - structuredIntervalRemainingMs;
+
+        if (structuredWorkoutRunning && structuredIntervalStartedAt !== null) {
+            currentElapsedMs =
+                totalDurationMs -
+                Math.max(
+                    0,
+                    structuredIntervalRemainingMs -
+                    (Date.now() - structuredIntervalStartedAt)
+                );
+        }
+
+        elapsed += Math.max(0, currentElapsedMs / 1000);
+    }
+
+    return elapsed;
+}
+
+
+function renderStructuredWorkout() {
+    const workout =
+        activeStructuredWorkout || displayedStructuredWorkout;
+
+    if (!workout) {
+        workoutProgressDisplay.textContent = "0%";
+        workoutProgressBar.style.width = "0%";
+
+        workoutIntervalDisplay.innerHTML = `
+            <p class="card-description">
+                Choose a saved workout to get started.
+            </p>
+        `;
+
+        return;
+    }
+
+    const totalDuration = workout.intervals.reduce(
+        (sum, interval) => sum + interval.durationSeconds,
+        0
+    );
+
+    let elapsed = 0;
+
+    if (activeStructuredWorkout) {
+        elapsed = getStructuredWorkoutElapsedSeconds();
+    } else if (workout.completed) {
+        elapsed = totalDuration;
+    }
+
+    const progress = totalDuration > 0
+        ? Math.min(100, Math.round((elapsed / totalDuration) * 100))
+        : 0;
+
+    workoutProgressDisplay.textContent = progress + "%";
+    workoutProgressBar.style.width = progress + "%";
+
+    workoutIntervalDisplay.innerHTML = "";
+
+    const heading = document.createElement("h3");
+    heading.textContent = workout.name;
+    workoutIntervalDisplay.appendChild(heading);
+
+    workout.intervals.forEach((interval, index) => {
+        const stats = workout.intervalStats
+            ? workout.intervalStats[index]
+            : null;
+
+        const card = document.createElement("div");
+        card.className = "workout-interval";
+
+        if (
+            activeStructuredWorkout &&
+            index === structuredIntervalIndex
+        ) {
+            card.classList.add("active");
+        }
+
+        if (
+            activeStructuredWorkout &&
+            index < structuredIntervalIndex
+        ) {
+            card.classList.add("completed");
+        }
+
+        if (workout.completed) {
+            card.classList.add("completed");
+        }
+
+        const title = document.createElement("h4");
+        title.textContent =
+            "Interval " + (index + 1) +
+            " · " + formatShortTime(interval.durationSeconds) +
+            " · " + interval.watts + " W";
+
+        const statistics = document.createElement("div");
+        statistics.className = "interval-statistics";
+
+        const power = document.createElement("div");
+        const powerLabel = document.createElement("small");
+        const powerValue = document.createElement("strong");
+
+        powerLabel.textContent = "AVERAGE POWER";
+        powerValue.textContent = stats
+            ? getIntervalAverage(stats.powerSum, stats.powerSamples) + " W"
+            : "--";
+
+        power.appendChild(powerLabel);
+        power.appendChild(powerValue);
+
+        const cadence = document.createElement("div");
+        const cadenceLabel = document.createElement("small");
+        const cadenceValue = document.createElement("strong");
+
+        cadenceLabel.textContent = "AVERAGE CADENCE";
+        cadenceValue.textContent = stats
+            ? getIntervalAverage(stats.cadenceSum, stats.cadenceSamples) + " RPM"
+            : "--";
+
+        cadence.appendChild(cadenceLabel);
+        cadence.appendChild(cadenceValue);
+
+        statistics.appendChild(power);
+        statistics.appendChild(cadence);
+
+        card.appendChild(title);
+        card.appendChild(statistics);
+
+        workoutIntervalDisplay.appendChild(card);
+    });
+}
+
+
+// ------------------------------------------------------------
+// 14. STRUCTURED WORKOUT PLAYER
+// ------------------------------------------------------------
+
+async function startStructuredWorkout(workout) {
+    try {
+        if (!trainerControlled) {
+            throw new Error("Please connect your trainer first.");
+        }
+
+        if (manualERGActive) {
+            throw new Error("Stop manual ERG mode before starting a workout.");
+        }
+
+        if (activeStructuredWorkout) {
+            throw new Error("A workout is already running.");
+        }
+
+        if (!workout || !workout.intervals || workout.intervals.length === 0) {
+            throw new Error("This workout has no intervals.");
+        }
+
+        const copiedIntervals = workout.intervals.map(interval => ({
+            durationSeconds: Number(interval.durationSeconds),
+            watts: Number(interval.watts)
+        }));
+
+        if (copiedIntervals.some(interval =>
+            !Number.isFinite(interval.durationSeconds) ||
+            interval.durationSeconds <= 0 ||
+            !Number.isFinite(interval.watts) ||
+            interval.watts < 0
+        )) {
+            throw new Error("This workout contains an invalid interval.");
+        }
+
+        activeStructuredWorkout = {
+            name: workout.name,
+            intervals: copiedIntervals,
+            intervalStats: copiedIntervals.map(() => ({
+                powerSum: 0,
+                powerSamples: 0,
+                cadenceSum: 0,
+                cadenceSamples: 0
+            })),
+            completed: false
+        };
+
+        displayedStructuredWorkout = activeStructuredWorkout;
+
+        structuredIntervalIndex = 0;
+        structuredWorkoutRunning = false;
+        structuredIntervalStartedAt = null;
+        advancingInterval = false;
+
+        sessionElapsedBeforePause = 0;
+        sessionStartedAt = null;
+
+        const firstInterval = activeStructuredWorkout.intervals[0];
+
+        structuredIntervalRemainingMs =
+            firstInterval.durationSeconds * 1000;
+
+        renderStructuredWorkout();
+
+        await setTrainerPower(firstInterval.watts);
+        await startTrainer();
+
+        structuredWorkoutRunning = true;
+        structuredIntervalStartedAt = Date.now();
+        sessionStartedAt = Date.now();
+
+        setWorkoutState("running");
+
+        console.log("Structured workout started:", workout.name);
+
+    } catch (error) {
+        activeStructuredWorkout = null;
+        structuredWorkoutRunning = false;
+        structuredIntervalStartedAt = null;
+        sessionStartedAt = null;
+
+        setWorkoutState("ready");
+        renderStructuredWorkout();
+
+        showError(error.message);
+    }
+}
+
+
+async function pauseStructuredWorkout() {
+    try {
+        if (!activeStructuredWorkout || !structuredWorkoutRunning) {
+            return;
+        }
+
+        const now = Date.now();
+
+        const intervalElapsed =
+            now - structuredIntervalStartedAt;
+
+        structuredIntervalRemainingMs = Math.max(
+            0,
+            structuredIntervalRemainingMs - intervalElapsed
+        );
+
+        sessionElapsedBeforePause +=
+            (now - sessionStartedAt) / 1000;
+
+        sessionStartedAt = null;
+        structuredIntervalStartedAt = null;
+        structuredWorkoutRunning = false;
+
+        await pauseTrainer();
+
+        setWorkoutState("paused");
+
+        renderStructuredWorkout();
+
+        console.log("Workout paused.");
+
+    } catch (error) {
+        showError(error.message);
+    }
+}
+
+
+async function resumeStructuredWorkout() {
+    try {
+        if (!activeStructuredWorkout || structuredWorkoutRunning) {
+            return;
+        }
+
+        const interval =
+            activeStructuredWorkout.intervals[structuredIntervalIndex];
+
+        if (!interval) {
+            return;
+        }
+
+        await setTrainerPower(interval.watts);
+        await startTrainer();
+
+        structuredIntervalStartedAt = Date.now();
+        sessionStartedAt = Date.now();
+        structuredWorkoutRunning = true;
+
+        setWorkoutState("running");
+
+        console.log("Workout resumed.");
+
+    } catch (error) {
+        showError(error.message);
+    }
+}
+
+
+async function advanceStructuredInterval() {
+    if (!activeStructuredWorkout || advancingInterval) {
+        return;
+    }
+
+    advancingInterval = true;
+
+    try {
+        structuredIntervalIndex++;
+
+        if (
+            structuredIntervalIndex >=
+            activeStructuredWorkout.intervals.length
+        ) {
+            await finishStructuredWorkout();
+            return;
+        }
+
+        const nextInterval =
+            activeStructuredWorkout.intervals[structuredIntervalIndex];
+
+        structuredIntervalRemainingMs =
+            nextInterval.durationSeconds * 1000;
+
+        structuredIntervalStartedAt = Date.now();
+
+        await setTrainerPower(nextInterval.watts);
+
+        renderStructuredWorkout();
+
+        console.log(
+            "Starting interval",
+            structuredIntervalIndex + 1,
+            "at",
+            nextInterval.watts,
+            "W"
+        );
+
+    } catch (error) {
+        showError(error.message);
+        await stopStructuredWorkout();
+    } finally {
+        advancingInterval = false;
+    }
+}
+
+
+async function finishStructuredWorkout() {
+    if (!activeStructuredWorkout) {
+        return;
+    }
+
+    const completedWorkout = activeStructuredWorkout;
+
+    try {
+        await stopTrainer();
+    } catch (error) {
+        console.error("Could not stop trainer:", error);
+    }
+
+    completedWorkout.completed = true;
+
+    activeStructuredWorkout = null;
+    displayedStructuredWorkout = completedWorkout;
+
+    structuredWorkoutRunning = false;
+    structuredIntervalStartedAt = null;
+
+    if (sessionStartedAt !== null) {
+        sessionElapsedBeforePause +=
+            (Date.now() - sessionStartedAt) / 1000;
+    }
+
+    sessionStartedAt = null;
+
+    setWorkoutState("completed");
+
+    renderStructuredWorkout();
+
+    console.log("Workout completed.");
+}
+
+
+async function stopStructuredWorkout() {
+    if (!activeStructuredWorkout) {
+        return;
+    }
+
+    try {
+        await stopTrainer();
+    } catch (error) {
+        console.error("Could not stop trainer:", error);
+    }
+
+    activeStructuredWorkout = null;
+    structuredWorkoutRunning = false;
+    structuredIntervalStartedAt = null;
+    sessionStartedAt = null;
+
+    sessionElapsedBeforePause = 0;
+
+    setWorkoutState("ready");
+
+    renderStructuredWorkout();
+
+    console.log("Workout stopped.");
+}
+
+
+// ------------------------------------------------------------
+// 15. WORKOUT TIMER TICK
+// ------------------------------------------------------------
+
+async function updateWorkoutTimer() {
+    updateSessionTimer();
+
+    if (!activeStructuredWorkout || !structuredWorkoutRunning) {
+        return;
+    }
+
+    const elapsedSinceIntervalStart =
+        Date.now() - structuredIntervalStartedAt;
+
+    const remaining =
+        structuredIntervalRemainingMs - elapsedSinceIntervalStart;
+
+    if (remaining <= 0) {
+        await advanceStructuredInterval();
+    }
+
+    renderStructuredWorkout();
+}
+
+
+// ------------------------------------------------------------
+// 16. BUTTON EVENT LISTENERS
+// ------------------------------------------------------------
+
+connectButton.addEventListener("click", connectTrainer);
+
+decreaseButton.addEventListener("click", () => {
+    const current = Number(targetWattsInput.value) || 0;
+
+    targetWattsInput.value = Math.max(0, current - 5);
+});
+
+increaseButton.addEventListener("click", () => {
+    const current = Number(targetWattsInput.value) || 0;
+
+    targetWattsInput.value = Math.min(2000, current + 5);
+});
+
+setTargetButton.addEventListener("click", applyTargetPower);
+
+manualStartButton.addEventListener("click", startManualERG);
+
+manualStopButton.addEventListener("click", stopManualERG);
+
+pauseButton.addEventListener("click", pauseStructuredWorkout);
+
+resumeButton.addEventListener("click", resumeStructuredWorkout);
+
+stopButton.addEventListener("click", stopStructuredWorkout);
+
+addIntervalButton.addEventListener("click", () => {
+    createIntervalRow();
+});
+
+intervalList.addEventListener(
+    "input",
+    handleIntervalListChange
+);
+
+intervalList.addEventListener(
+    "click",
+    handleIntervalListClick
+);
+
+saveWorkoutButton.addEventListener("click", saveWorkout);
+
+savedWorkoutList.addEventListener(
+    "click",
+    handleSavedWorkoutClick
+);
+
+
+// ------------------------------------------------------------
+// 17. INITIALISE THE APP
+// ------------------------------------------------------------
+
+loadSavedWorkouts();
+
+updateWorkoutSummary();
+
+renderStructuredWorkout();
+
+setConnectionStatus("NOT CONNECTED");
+
+setWorkoutState("ready");
+
+updateButtonStates();
+
+ticker = setInterval(updateWorkoutTimer, 200);
+
+console.log("PACE app.js loaded successfully.");
