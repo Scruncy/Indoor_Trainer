@@ -353,6 +353,18 @@ async function stopTrainer() {
     await sendControlCommand([0x08, 0x01]);
 }
 
+async function switchToFreeRide() {
+    await sendControlCommand([
+        0x11,
+        0x00, 0x00, // Wind speed: 0
+        0x00, 0x00, // Grade: 0%
+        40,         // Rolling resistance
+        51          // Wind resistance coefficient
+    ]);
+
+    console.log("Trainer switched to free ride.");
+}
+
 
 // ------------------------------------------------------------
 // 7. BLUETOOTH CONNECTION
@@ -543,22 +555,7 @@ function decodeBikeData(event) {
 // 9. MANUAL ERG MODE
 // ------------------------------------------------------------
 
-async function applyTargetPower() {
-    try {
-        if (!trainerControlled) {
-            throw new Error("Please connect your trainer first.");
-        }
 
-        const watts = getTargetWatts();
-
-        await setTrainerPower(watts);
-
-        console.log("Manual target applied:", watts, "W.");
-
-    } catch (error) {
-        showError(error.message);
-    }
-}
 
 
 async function startManualERG() {
@@ -595,17 +592,8 @@ async function stopManualERG() {
     try {
         if (!manualERGActive) return;
 
-        // Stop the current ERG session
         await stopTrainer();
-
-        // Switch to simulation mode (flat terrain)
-        await sendControlCommand([
-            0x11,
-            0x00, 0x00, // Wind speed: 0
-            0x00, 0x00, // Grade: 0%
-            40,         // Rolling resistance: 0.0040
-            51          // Wind resistance coefficient: 0.51
-        ]);
+        await switchToFreeRide();
 
         manualERGActive = false;
         sessionStartedAt = null;
@@ -1227,6 +1215,7 @@ async function pauseStructuredWorkout() {
         structuredWorkoutRunning = false;
 
         await stopTrainer();
+        await switchToFreeRide();
 
         setWorkoutState("paused");
 
@@ -1317,6 +1306,7 @@ async function advanceStructuredInterval() {
 }
 
 
+
 async function finishStructuredWorkout() {
     if (!activeStructuredWorkout) {
         return;
@@ -1324,19 +1314,21 @@ async function finishStructuredWorkout() {
 
     const completedWorkout = activeStructuredWorkout;
 
+    // Stop counting workout time and samples
+    structuredWorkoutRunning = false;
+    structuredIntervalStartedAt = null;
+
     try {
         await stopTrainer();
+        await switchToFreeRide();
     } catch (error) {
-        console.error("Could not stop trainer:", error);
+        console.error("Could not stop trainer or switch to free ride:", error);
     }
 
     completedWorkout.completed = true;
 
     activeStructuredWorkout = null;
     displayedStructuredWorkout = completedWorkout;
-
-    structuredWorkoutRunning = false;
-    structuredIntervalStartedAt = null;
 
     if (sessionStartedAt !== null) {
         sessionElapsedBeforePause +=
@@ -1349,8 +1341,9 @@ async function finishStructuredWorkout() {
 
     renderStructuredWorkout();
 
-    console.log("Workout completed.");
+    console.log("Workout completed. Free ride mode.");
 }
+
 
 
 async function stopStructuredWorkout() {
@@ -1358,25 +1351,28 @@ async function stopStructuredWorkout() {
         return;
     }
 
-    try {
-        await stopTrainer();
-    } catch (error) {
-        console.error("Could not stop trainer:", error);
-    }
-
-    activeStructuredWorkout = null;
+    // Stop counting workout time and samples immediately
     structuredWorkoutRunning = false;
     structuredIntervalStartedAt = null;
     sessionStartedAt = null;
 
+    try {
+        await stopTrainer();
+        await switchToFreeRide();
+    } catch (error) {
+        console.error("Could not stop trainer or switch to free ride:", error);
+    }
+
+    activeStructuredWorkout = null;
     sessionElapsedBeforePause = 0;
 
     setWorkoutState("ready");
 
     renderStructuredWorkout();
 
-    console.log("Workout stopped.");
+    console.log("Workout stopped. Free ride mode.");
 }
+
 
 
 // ------------------------------------------------------------
@@ -1422,7 +1418,7 @@ increaseButton.addEventListener("click", () => {
     targetWattsInput.value = Math.min(2000, current + 5);
 });
 
-setTargetButton.addEventListener("click", applyTargetPower);
+
 
 manualStartButton.addEventListener("click", startManualERG);
 
