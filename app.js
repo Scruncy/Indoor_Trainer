@@ -35,6 +35,16 @@ let sessionStartedAt = null;
 
 let ticker = null;
 
+// FIT activity recording for structured workouts only.
+let fitRecording = null;
+let fitEncoderModulePromise = null;
+let latestPowerWatts = null;
+let latestCadenceRpm = null;
+let fitExportPanel = null;
+let fitExportButton = null;
+let fitExportStatus = null;
+let lastFitExportUrl = null;
+
 let savedWorkouts = [];
 
 const STORAGE_KEY = "paceSavedWorkouts";
@@ -466,6 +476,8 @@ function handleDisconnect() {
 
     currentPowerDisplay.textContent = "---";
     cadenceDisplay.textContent = "---";
+    latestPowerWatts = null;
+    latestCadenceRpm = null;
 
     setConnectionStatus("NOT CONNECTED");
     setWorkoutState("ready");
@@ -473,6 +485,319 @@ function handleDisconnect() {
     renderStructuredWorkout();
 }
 
+
+// ------------------------------------------------------------
+// 7A. FIT ACTIVITY RECORDING (STRUCTURED WORKOUTS ONLY)
+// ------------------------------------------------------------
+
+function ensureFitExportPanel() {
+    if (fitExportPanel) return;
+
+    fitExportPanel = document.createElement("section");
+    fitExportPanel.id = "fitExportPanel";
+    fitExportPanel.style.cssText = [
+        "display:none",
+        "margin-top:18px",
+        "padding:18px",
+        "border:1px solid rgba(183,243,74,.35)",
+        "border-radius:14px",
+        "background:#20251b"
+    ].join(";");
+
+    const heading = document.createElement("h3");
+    heading.textContent = "Workout recorded";
+    heading.style.marginTop = "0";
+
+    fitExportStatus = document.createElement("p");
+    fitExportStatus.id = "fitExportStatus";
+    fitExportStatus.textContent = "Your FIT file is ready.";
+
+    fitExportButton = document.createElement("button");
+    fitExportButton.id = "downloadFitButton";
+    fitExportButton.type = "button";
+    fitExportButton.textContent = "DOWNLOAD FIT";
+    fitExportButton.style.cssText = [
+        "background:#b7f34a",
+        "color:#171a14",
+        "font-weight:700",
+        "border:0",
+        "border-radius:8px",
+        "padding:12px 18px",
+        "cursor:pointer"
+    ].join(";");
+    fitExportButton.addEventListener("click", downloadFitFile);
+
+    fitExportPanel.appendChild(heading);
+    fitExportPanel.appendChild(fitExportStatus);
+    fitExportPanel.appendChild(fitExportButton);
+
+    if (workoutIntervalDisplay && workoutIntervalDisplay.parentNode) {
+        workoutIntervalDisplay.insertAdjacentElement("afterend", fitExportPanel);
+    } else {
+        document.body.appendChild(fitExportPanel);
+    }
+}
+
+function hideFitExportPanel() {
+    ensureFitExportPanel();
+    fitExportPanel.style.display = "none";
+    if (fitExportButton) fitExportButton.disabled = false;
+    if (lastFitExportUrl) {
+        URL.revokeObjectURL(lastFitExportUrl);
+        lastFitExportUrl = null;
+    }
+}
+
+function beginFitRecording(workoutName) {
+    hideFitExportPanel();
+
+    const startTime = new Date();
+    fitRecording = {
+        name: workoutName || "PACE Indoor Cycling Workout",
+        startTime,
+        samples: [],
+        events: [],
+        active: true,
+        lastSampleAt: 0,
+        activeTimerMs: 0,
+        activeSegmentStartedAt: Date.now()
+    };
+
+    fitRecording.events.push({ timestamp: startTime, eventType: 0 });
+    recordFitSample(true);
+    console.log("FIT recording started.");
+}
+
+function recordFitSample(force = false) {
+    if (!fitRecording || !fitRecording.active || !structuredWorkoutRunning) {
+        return;
+    }
+
+    const now = Date.now();
+    if (!force && now - fitRecording.lastSampleAt < 1000) {
+        return;
+    }
+
+    const sample = {
+        timestamp: new Date(now),
+        power: Number.isFinite(latestPowerWatts)
+            ? Math.max(0, Math.min(65534, Math.round(latestPowerWatts)))
+            : null,
+        cadence: Number.isFinite(latestCadenceRpm)
+            ? Math.max(0, Math.min(254, Math.round(latestCadenceRpm)))
+            : null
+    };
+
+    // Do not add a second record with the same whole-second timestamp.
+    const fitSecond = Math.floor(now / 1000);
+    if (fitRecording.samples.length) {
+        const previousSecond = Math.floor(
+            fitRecording.samples[fitRecording.samples.length - 1].timestamp.getTime() / 1000
+        );
+        if (fitSecond <= previousSecond) return;
+    }
+
+    fitRecording.samples.push(sample);
+    fitRecording.lastSampleAt = now;
+}
+
+function pauseFitRecording() {
+    if (!fitRecording || !fitRecording.active) return;
+
+    recordFitSample(true);
+    const now = Date.now();
+    if (fitRecording.activeSegmentStartedAt !== null) {
+        fitRecording.activeTimerMs += now - fitRecording.activeSegmentStartedAt;
+    }
+    fitRecording.activeSegmentStartedAt = null;
+    fitRecording.events.push({ timestamp: new Date(now), eventType: 1 });
+}
+
+function resumeFitRecording() {
+    if (!fitRecording || !fitRecording.active) return;
+
+    const now = Date.now();
+    fitRecording.activeSegmentStartedAt = now;
+    fitRecording.events.push({ timestamp: new Date(now), eventType: 0 });
+    recordFitSample(true);
+}
+
+async function createFitActivityBytes(recording) {
+    if (!fitEncoderModulePromise) {
+        fitEncoderModulePromise = import(
+            "https://esm.sh/@garmin/fitsdk@21.222.0"
+        ).catch(error => {
+            fitEncoderModulePromise = null;
+            throw error;
+        });
+    }
+
+    const module = await fitEncoderModulePromise;
+    const Encoder = module.Encoder;
+    const Profile = module.Profile;
+    if (!Encoder || !Profile || !Profile.MesgNum) {
+        throw new Error("The Garmin FIT encoder could not be loaded.");
+    }
+
+    const encoder = new Encoder();
+    const start = recording.startTime;
+    const end = recording.endTime;
+    const elapsedSeconds = Math.max(0, (end.getTime() - start.getTime()) / 1000);
+    const timerSeconds = Math.max(0, recording.activeTimerMs / 1000);
+
+    const powerSamples = recording.samples
+        .map(sample => sample.power)
+        .filter(value => Number.isFinite(value));
+    const cadenceSamples = recording.samples
+        .map(sample => sample.cadence)
+        .filter(value => Number.isFinite(value));
+
+    const averagePower = powerSamples.length
+        ? Math.round(powerSamples.reduce((sum, value) => sum + value, 0) / powerSamples.length)
+        : undefined;
+    const maximumPower = powerSamples.length ? Math.max(...powerSamples) : undefined;
+    const averageCadence = cadenceSamples.length
+        ? Math.round(cadenceSamples.reduce((sum, value) => sum + value, 0) / cadenceSamples.length)
+        : undefined;
+
+    // File ID must be the first message in a FIT activity file.
+    encoder.onMesg(Profile.MesgNum.FILE_ID, {
+        type: 4,                 // activity
+        manufacturer: 255,      // development
+        product: 1,
+        serialNumber: 0,
+        timeCreated: start
+    });
+
+    // Timer events and sensor records are written in timestamp order.
+    const timeline = [];
+    recording.events.forEach(event => timeline.push({ kind: "event", value: event }));
+    recording.samples.forEach(sample => timeline.push({ kind: "record", value: sample }));
+    timeline.sort((a, b) => {
+        const timeDifference = a.value.timestamp - b.value.timestamp;
+        if (timeDifference !== 0) return timeDifference;
+        // At the same timestamp, write a final sensor record before timer-stop.
+        if (a.kind === "event" && a.value.eventType === 0) return -1;
+        if (b.kind === "event" && b.value.eventType === 0) return 1;
+        if (a.kind === "event" && a.value.eventType === 1) return 1;
+        if (b.kind === "event" && b.value.eventType === 1) return -1;
+        return 0;
+    });
+
+    for (const item of timeline) {
+        if (item.kind === "event") {
+            encoder.onMesg(Profile.MesgNum.EVENT, {
+                timestamp: item.value.timestamp,
+                event: 0,          // timer
+                eventType: item.value.eventType
+            });
+        } else {
+            const record = { timestamp: item.value.timestamp };
+            if (item.value.cadence !== null) record.cadence = item.value.cadence;
+            if (item.value.power !== null) record.power = item.value.power;
+            encoder.onMesg(Profile.MesgNum.RECORD, record);
+        }
+    }
+
+    // Required Lap summary (one lap for the complete structured workout).
+    encoder.onMesg(Profile.MesgNum.LAP, {
+        event: 0,
+        eventType: 1,
+        startTime: start,
+        totalElapsedTime: elapsedSeconds,
+        totalTimerTime: timerSeconds,
+        ...(averageCadence === undefined ? {} : { avgCadence: averageCadence }),
+        ...(averagePower === undefined ? {} : { avgPower: averagePower }),
+        ...(maximumPower === undefined ? {} : { maxPower: maximumPower }),
+        timestamp: end
+    });
+
+    // Required Session summary. Sport 2 = cycling, sub-sport 6 = indoor cycling.
+    encoder.onMesg(Profile.MesgNum.SESSION, {
+        event: 0,
+        eventType: 1,
+        startTime: start,
+        sport: 2,
+        subSport: 6,
+        totalElapsedTime: elapsedSeconds,
+        totalTimerTime: timerSeconds,
+        ...(averageCadence === undefined ? {} : { avgCadence: averageCadence }),
+        ...(averagePower === undefined ? {} : { avgPower: averagePower }),
+        ...(maximumPower === undefined ? {} : { maxPower: maximumPower }),
+        firstLapIndex: 0,
+        numLaps: 1,
+        timestamp: end,
+        messageIndex: 0
+    });
+
+    // Required Activity summary, written last (summary-last pattern).
+    encoder.onMesg(Profile.MesgNum.ACTIVITY, {
+        totalTimerTime: timerSeconds,
+        numSessions: 1,
+        type: 0,
+        event: 0,
+        eventType: 1,
+        timestamp: end
+    });
+
+    return encoder.close();
+}
+
+async function finalizeFitRecording() {
+    if (!fitRecording || !fitRecording.active) return;
+
+    recordFitSample(true);
+    const now = Date.now();
+    if (fitRecording.activeSegmentStartedAt !== null) {
+        fitRecording.activeTimerMs += now - fitRecording.activeSegmentStartedAt;
+    }
+    fitRecording.activeSegmentStartedAt = null;
+    fitRecording.active = false;
+    fitRecording.endTime = new Date(now);
+    if (
+        fitRecording.events.length === 0 ||
+        fitRecording.events[fitRecording.events.length - 1].eventType === 0
+    ) {
+        fitRecording.events.push({ timestamp: fitRecording.endTime, eventType: 1 });
+    }
+
+    try {
+        const bytes = await createFitActivityBytes(fitRecording);
+        const blob = new Blob([bytes], { type: "application/vnd.ant.fit" });
+        if (lastFitExportUrl) URL.revokeObjectURL(lastFitExportUrl);
+        lastFitExportUrl = URL.createObjectURL(blob);
+
+        ensureFitExportPanel();
+        const durationSeconds = Math.round(fitRecording.activeTimerMs / 1000);
+        fitExportStatus.textContent =
+            "FIT file ready · " + formatTime(durationSeconds) +
+            " · " + fitRecording.samples.length + " recorded data points.";
+        fitExportPanel.style.display = "block";
+        fitExportPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        console.log("FIT activity file created.");
+    } catch (error) {
+        console.error("Could not create FIT activity:", error);
+        ensureFitExportPanel();
+        fitExportStatus.textContent =
+            "Could not create the FIT file: " + error.message;
+        fitExportPanel.style.display = "block";
+        fitExportButton.disabled = true;
+    }
+}
+
+function downloadFitFile() {
+    if (!lastFitExportUrl) return;
+
+    const datePart = fitRecording && fitRecording.startTime
+        ? fitRecording.startTime.toISOString().slice(0, 10)
+        : new Date().toISOString().slice(0, 10);
+    const anchor = document.createElement("a");
+    anchor.href = lastFitExportUrl;
+    anchor.download = "PACE-workout-" + datePart + ".fit";
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+}
 
 // ------------------------------------------------------------
 // 8. LIVE BIKE DATA
@@ -497,6 +822,7 @@ function decodeBikeData(event) {
     // Instantaneous cadence.
     if (flags & (1 << 2)) {
         const cadence = data.getUint16(offset, true) / 2;
+        latestCadenceRpm = cadence;
 
         cadenceDisplay.textContent = cadence.toFixed(0);
 
@@ -531,6 +857,7 @@ function decodeBikeData(event) {
     // Instantaneous power.
     if (flags & (1 << 6)) {
         const power = data.getInt16(offset, true);
+        latestPowerWatts = power;
 
         currentPowerDisplay.textContent = power;
 
@@ -547,6 +874,7 @@ function decodeBikeData(event) {
         offset += 2;
     }
 
+    recordFitSample();
     renderStructuredWorkout();
 }
 
@@ -1450,6 +1778,7 @@ async function startStructuredWorkout(workout) {
         structuredWorkoutRunning = true;
         structuredIntervalStartedAt = Date.now();
         sessionStartedAt = Date.now();
+        beginFitRecording(workout.name);
 
         setWorkoutState("running");
 
@@ -1489,6 +1818,7 @@ async function pauseStructuredWorkout() {
             (now - sessionStartedAt) / 1000;
 
         sessionStartedAt = null;
+        pauseFitRecording();
         structuredIntervalStartedAt = null;
         structuredWorkoutRunning = false;
 
@@ -1526,6 +1856,7 @@ async function resumeStructuredWorkout() {
         structuredIntervalStartedAt = Date.now();
         sessionStartedAt = Date.now();
         structuredWorkoutRunning = true;
+        resumeFitRecording();
 
         setWorkoutState("running");
 
@@ -1592,9 +1923,17 @@ async function finishStructuredWorkout() {
 
     const completedWorkout = activeStructuredWorkout;
 
-    // Stop counting workout time and samples
+    // Freeze the workout clock and capture its final sensor sample.
+    recordFitSample(true);
+    if (sessionStartedAt !== null) {
+        sessionElapsedBeforePause += (Date.now() - sessionStartedAt) / 1000;
+    }
+    sessionStartedAt = null;
     structuredWorkoutRunning = false;
     structuredIntervalStartedAt = null;
+
+    // Finish the FIT activity before stopping the trainer.
+    await finalizeFitRecording();
 
     try {
         await stopTrainer();
@@ -1607,11 +1946,6 @@ async function finishStructuredWorkout() {
 
     activeStructuredWorkout = null;
     displayedStructuredWorkout = completedWorkout;
-
-    if (sessionStartedAt !== null) {
-        sessionElapsedBeforePause +=
-            (Date.now() - sessionStartedAt) / 1000;
-    }
 
     sessionStartedAt = null;
 
@@ -1629,10 +1963,15 @@ async function stopStructuredWorkout() {
         return;
     }
 
-    // Stop counting workout time and samples immediately
+    // Freeze the workout clock and save the completed portion as a FIT activity.
+    recordFitSample(true);
+    if (sessionStartedAt !== null) {
+        sessionElapsedBeforePause += (Date.now() - sessionStartedAt) / 1000;
+    }
+    sessionStartedAt = null;
     structuredWorkoutRunning = false;
     structuredIntervalStartedAt = null;
-    sessionStartedAt = null;
+    await finalizeFitRecording();
 
     try {
         await stopTrainer();
@@ -1736,6 +2075,8 @@ savedWorkoutList.addEventListener(
 
 loadSavedWorkouts();
 
+ensureFitExportPanel();
+
 updateWorkoutSummary();
 
 renderStructuredWorkout();
@@ -1749,3 +2090,4 @@ updateButtonStates();
 ticker = setInterval(updateWorkoutTimer, 200);
 
 console.log("PACE app.js loaded successfully.");
+
