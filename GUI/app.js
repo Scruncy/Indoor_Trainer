@@ -988,6 +988,78 @@ function getStructuredWorkoutElapsedSeconds() {
 }
 
 
+function getWorkoutOverallAverages(workout) {
+    const stats = workout.intervalStats || [];
+
+    const totals = stats.reduce((result, intervalStats) => {
+        result.powerSum += intervalStats.powerSum || 0;
+        result.powerSamples += intervalStats.powerSamples || 0;
+        result.cadenceSum += intervalStats.cadenceSum || 0;
+        result.cadenceSamples += intervalStats.cadenceSamples || 0;
+        return result;
+    }, {
+        powerSum: 0,
+        powerSamples: 0,
+        cadenceSum: 0,
+        cadenceSamples: 0
+    });
+
+    return {
+        power: getIntervalAverage(totals.powerSum, totals.powerSamples),
+        cadence: getIntervalAverage(totals.cadenceSum, totals.cadenceSamples)
+    };
+}
+
+
+async function handleStructuredTargetPowerChange(input, interval, index, workout) {
+    const newWatts = Number(input.value);
+
+    if (
+        !Number.isFinite(newWatts) ||
+        !Number.isInteger(newWatts) ||
+        newWatts < 0 ||
+        newWatts > 2000
+    ) {
+        input.value = interval.watts;
+        showError("Target power must be a whole number between 0 and 2000 watts.");
+        return;
+    }
+
+    const previousWatts = interval.watts;
+    interval.watts = newWatts;
+
+    const title = input.closest(".workout-interval")?.querySelector("h4");
+    if (title) {
+        title.textContent =
+            "Interval " + (index + 1) +
+            " · " + formatShortTime(interval.durationSeconds);
+    }
+
+    // Only send a new command when this is the currently running interval.
+    // Future intervals use the updated value when they start. A paused
+    // interval uses it when resumeStructuredWorkout() reapplies its target.
+    if (
+        activeStructuredWorkout === workout &&
+        structuredWorkoutRunning &&
+        index === structuredIntervalIndex
+    ) {
+        input.disabled = true;
+
+        try {
+            await setTrainerPower(newWatts);
+            console.log("Current interval target updated to", newWatts, "W.");
+        } catch (error) {
+            interval.watts = previousWatts;
+            input.value = previousWatts;
+            showError("Could not update trainer power: " + error.message);
+        } finally {
+            input.disabled = false;
+            renderStructuredWorkout();
+        }
+    }
+}
+
+
 function renderStructuredWorkout() {
     const workout =
         activeStructuredWorkout || displayedStructuredWorkout;
@@ -995,13 +1067,12 @@ function renderStructuredWorkout() {
     if (!workout) {
         workoutProgressDisplay.textContent = "0%";
         workoutProgressBar.style.width = "0%";
-
+        workoutIntervalDisplay._renderedWorkout = null;
         workoutIntervalDisplay.innerHTML = `
             <p class="card-description">
                 Choose a saved workout to get started.
             </p>
         `;
-
         return;
     }
 
@@ -1025,81 +1096,147 @@ function renderStructuredWorkout() {
     workoutProgressDisplay.textContent = progress + "%";
     workoutProgressBar.style.width = progress + "%";
 
-    workoutIntervalDisplay.innerHTML = "";
+    // Build the player only when the displayed workout changes. The timer
+    // refreshes this function every 200 ms, so keeping the same input elements
+    // prevents the target-power fields from losing focus while being edited.
+    if (
+        workoutIntervalDisplay._renderedWorkout !== workout ||
+        workoutIntervalDisplay.children.length !== workout.intervals.length + 2
+    ) {
+        workoutIntervalDisplay.innerHTML = "";
 
-    const heading = document.createElement("h3");
+        const heading = document.createElement("h3");
+        heading.className = "structured-workout-heading";
+        workoutIntervalDisplay.appendChild(heading);
+
+        const overallStatistics = document.createElement("div");
+        overallStatistics.className = "interval-statistics overall-statistics";
+
+        const overallPower = document.createElement("div");
+        const overallPowerLabel = document.createElement("small");
+        const overallPowerValue = document.createElement("strong");
+        overallPowerLabel.textContent = "OVERALL AVERAGE POWER";
+        overallPower.appendChild(overallPowerLabel);
+        overallPower.appendChild(overallPowerValue);
+
+        const overallCadence = document.createElement("div");
+        const overallCadenceLabel = document.createElement("small");
+        const overallCadenceValue = document.createElement("strong");
+        overallCadenceLabel.textContent = "OVERALL AVERAGE CADENCE";
+        overallCadence.appendChild(overallCadenceLabel);
+        overallCadence.appendChild(overallCadenceValue);
+
+        overallStatistics.appendChild(overallPower);
+        overallStatistics.appendChild(overallCadence);
+        workoutIntervalDisplay.appendChild(overallStatistics);
+
+        workout.intervals.forEach((interval, index) => {
+            const card = document.createElement("div");
+            card.className = "workout-interval";
+
+            const title = document.createElement("h4");
+            card.appendChild(title);
+
+            const targetLabel = document.createElement("label");
+            targetLabel.className = "structured-target-label";
+            targetLabel.textContent = "TARGET POWER (W)";
+
+            const targetInput = document.createElement("input");
+            targetInput.type = "number";
+            targetInput.className = "structured-target-watts";
+            targetInput.min = "0";
+            targetInput.max = "2000";
+            targetInput.step = "1";
+            targetInput.value = interval.watts;
+            targetInput.setAttribute("aria-label", "Target power for interval " + (index + 1));
+            targetInput.addEventListener("change", () => {
+                handleStructuredTargetPowerChange(
+                    targetInput,
+                    interval,
+                    index,
+                    workout
+                );
+            });
+            targetLabel.appendChild(targetInput);
+            card.appendChild(targetLabel);
+
+            const statistics = document.createElement("div");
+            statistics.className = "interval-statistics";
+
+            const power = document.createElement("div");
+            const powerLabel = document.createElement("small");
+            const powerValue = document.createElement("strong");
+            powerLabel.textContent = "AVERAGE POWER";
+            power.appendChild(powerLabel);
+            power.appendChild(powerValue);
+
+            const cadence = document.createElement("div");
+            const cadenceLabel = document.createElement("small");
+            const cadenceValue = document.createElement("strong");
+            cadenceLabel.textContent = "AVERAGE CADENCE";
+            cadence.appendChild(cadenceLabel);
+            cadence.appendChild(cadenceValue);
+
+            statistics.appendChild(power);
+            statistics.appendChild(cadence);
+            card.appendChild(statistics);
+            workoutIntervalDisplay.appendChild(card);
+        });
+
+        workoutIntervalDisplay._renderedWorkout = workout;
+    }
+
+    const heading = workoutIntervalDisplay.querySelector(
+        ".structured-workout-heading"
+    );
     heading.textContent = workout.name;
-    workoutIntervalDisplay.appendChild(heading);
 
-    workout.intervals.forEach((interval, index) => {
+    const overallAverages = getWorkoutOverallAverages(workout);
+    const overallValues = workoutIntervalDisplay.querySelectorAll(
+        ".overall-statistics strong"
+    );
+    overallValues[0].textContent = overallAverages.power + " W";
+    overallValues[1].textContent = overallAverages.cadence + " RPM";
+
+    const cards = workoutIntervalDisplay.querySelectorAll(
+        ".workout-interval"
+    );
+
+    cards.forEach((card, index) => {
+        const interval = workout.intervals[index];
         const stats = workout.intervalStats
             ? workout.intervalStats[index]
             : null;
 
-        const card = document.createElement("div");
-        card.className = "workout-interval";
+        card.classList.toggle(
+            "active",
+            Boolean(activeStructuredWorkout) && index === structuredIntervalIndex
+        );
+        card.classList.toggle(
+            "completed",
+            Boolean(workout.completed) ||
+            (Boolean(activeStructuredWorkout) && index < structuredIntervalIndex)
+        );
 
-        if (
-            activeStructuredWorkout &&
-            index === structuredIntervalIndex
-        ) {
-            card.classList.add("active");
-        }
-
-        if (
-            activeStructuredWorkout &&
-            index < structuredIntervalIndex
-        ) {
-            card.classList.add("completed");
-        }
-
-        if (workout.completed) {
-            card.classList.add("completed");
-        }
-
-        const title = document.createElement("h4");
-        title.textContent =
+        card.querySelector("h4").textContent =
             "Interval " + (index + 1) +
-            " · " + formatShortTime(interval.durationSeconds) +
-            " · " + interval.watts + " W";
+            " · " + formatShortTime(interval.durationSeconds);
 
-        const statistics = document.createElement("div");
-        statistics.className = "interval-statistics";
+        const targetInput = card.querySelector(".structured-target-watts");
+        // Do not overwrite the value while the user is actively typing.
+        if (document.activeElement !== targetInput) {
+            targetInput.value = interval.watts;
+        }
 
-        const power = document.createElement("div");
-        const powerLabel = document.createElement("small");
-        const powerValue = document.createElement("strong");
-
-        powerLabel.textContent = "AVERAGE POWER";
-        powerValue.textContent = stats
+        const values = card.querySelectorAll(".interval-statistics strong");
+        values[0].textContent = stats
             ? getIntervalAverage(stats.powerSum, stats.powerSamples) + " W"
             : "--";
-
-        power.appendChild(powerLabel);
-        power.appendChild(powerValue);
-
-        const cadence = document.createElement("div");
-        const cadenceLabel = document.createElement("small");
-        const cadenceValue = document.createElement("strong");
-
-        cadenceLabel.textContent = "AVERAGE CADENCE";
-        cadenceValue.textContent = stats
+        values[1].textContent = stats
             ? getIntervalAverage(stats.cadenceSum, stats.cadenceSamples) + " RPM"
             : "--";
-
-        cadence.appendChild(cadenceLabel);
-        cadence.appendChild(cadenceValue);
-
-        statistics.appendChild(power);
-        statistics.appendChild(cadence);
-
-        card.appendChild(title);
-        card.appendChild(statistics);
-
-        workoutIntervalDisplay.appendChild(card);
     });
 }
-
 
 // ------------------------------------------------------------
 // 14. STRUCTURED WORKOUT PLAYER
