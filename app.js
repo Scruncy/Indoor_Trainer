@@ -1,5 +1,5 @@
 // ============================================================
-// PACE - Indoor Cycling
+// SCRUNCY - Indoor Cycling
 // Complete app.js
 // ============================================================
 
@@ -229,7 +229,7 @@ function setHeartRateConnectionStatus(message) {
 async function connectHeartRateMonitor() {
     try {
         if (!navigator.bluetooth) {
-            throw new Error("Web Bluetooth is unavailable. Open PACE in Chrome or Edge on a supported device.");
+            throw new Error("Web Bluetooth is unavailable. Open SCRUNCY in Chrome or Edge on a supported device.");
         }
 
         ensureHeartRateControls();
@@ -708,7 +708,7 @@ function beginFitRecording(workoutName) {
 
     const startTime = new Date();
     fitRecording = {
-        name: workoutName || "PACE Indoor Cycling Workout",
+        name: workoutName || "SCRUNCY Indoor Cycling Workout",
         startTime,
         samples: [],
         events: [],
@@ -1048,7 +1048,7 @@ function downloadFitFile() {
         : new Date().toISOString().slice(0, 10);
     const anchor = document.createElement("a");
     anchor.href = lastFitExportUrl;
-    anchor.download = "PACE-workout-" + datePart + ".fit";
+    anchor.download = "SCRUNCY-workout-" + datePart + ".fit";
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
@@ -2349,5 +2349,5 @@ updateButtonStates();
 
 ticker = setInterval(updateWorkoutTimer, 200);
 
-console.log("PACE app.js loaded successfully.");
+console.log("SCRUNCY app.js loaded successfully.");
 
