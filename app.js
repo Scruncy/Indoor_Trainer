@@ -40,6 +40,14 @@ let fitRecording = null;
 let fitEncoderModulePromise = null;
 let latestPowerWatts = null;
 let latestCadenceRpm = null;
+
+// Separate BLE heart-rate monitor connection (standard BLE Heart Rate Service).
+let heartRateDevice = null;
+let heartRateServer = null;
+let heartRateCharacteristic = null;
+let latestHeartRateBpm = null;
+let heartRateConnectButton = null;
+let heartRateConnectionStatus = null;
 let fitExportPanel = null;
 let fitExportButton = null;
 let fitExportStatus = null;
@@ -62,6 +70,9 @@ const INDOOR_BIKE_DATA =
 const FITNESS_MACHINE_CONTROL_POINT =
     "00002ad9-0000-1000-8000-00805f9b34fb";
 
+const HEART_RATE_SERVICE = "0000180d-0000-1000-8000-00805f9b34fb";
+const HEART_RATE_MEASUREMENT = "00002a37-0000-1000-8000-00805f9b34fb";
+
 
 // ------------------------------------------------------------
 // 3. HTML ELEMENTS
@@ -72,7 +83,7 @@ const connectionStatus = document.getElementById("connectionStatus");
 
 const currentPowerDisplay = document.getElementById("currentPower");
 const cadenceDisplay = document.getElementById("cadence");
-const heartRateDisplay = document.getElementById("heartRate");
+let heartRateDisplay = document.getElementById("heartRate");
 
 const targetWattsInput = document.getElementById("targetWatts");
 const decreaseButton = document.getElementById("decreaseButton");
@@ -158,6 +169,150 @@ function getTargetWatts() {
 function showError(message) {
     console.error(message);
     alert(message);
+}
+
+
+// ------------------------------------------------------------
+// HEART RATE MONITOR CONNECTION (STANDARD BLE HEART RATE SERVICE)
+// ------------------------------------------------------------
+
+function ensureHeartRateControls() {
+    if (heartRateConnectButton && heartRateConnectionStatus) return;
+
+    const host = connectionStatus?.parentElement || connectButton?.parentElement || document.body;
+    const panel = document.createElement("div");
+    panel.id = "heartRateConnectionControls";
+    panel.style.cssText = "display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;";
+
+    heartRateConnectButton = document.createElement("button");
+    heartRateConnectButton.type = "button";
+    heartRateConnectButton.id = "connectHeartRateButton";
+    heartRateConnectButton.textContent = "Connect heart rate monitor";
+    heartRateConnectButton.style.cssText = "padding:9px 13px;border-radius:8px;border:1px solid currentColor;cursor:pointer;";
+    heartRateConnectButton.addEventListener("click", connectHeartRateMonitor);
+
+    heartRateConnectionStatus = document.createElement("span");
+    heartRateConnectionStatus.id = "heartRateConnectionStatus";
+    heartRateConnectionStatus.textContent = "HR monitor not connected";
+    heartRateConnectionStatus.setAttribute("aria-live", "polite");
+
+    panel.appendChild(heartRateConnectButton);
+    panel.appendChild(heartRateConnectionStatus);
+    host.appendChild(panel);
+
+    // Keep the app functional even if the original HTML did not include this display.
+    if (!heartRateDisplay) {
+        const readout = document.createElement("span");
+        readout.style.cssText = "display:inline-flex;gap:6px;align-items:center;margin-top:8px;";
+        const label = document.createElement("strong");
+        label.textContent = "Heart rate:";
+        heartRateDisplay = document.createElement("span");
+        heartRateDisplay.id = "heartRate";
+        heartRateDisplay.textContent = "---";
+        readout.append(label, heartRateDisplay);
+        host.appendChild(readout);
+    }
+}
+
+function setHeartRateConnectionStatus(message) {
+    if (heartRateConnectionStatus) {
+        heartRateConnectionStatus.textContent = message;
+    }
+    if (heartRateConnectButton) {
+        heartRateConnectButton.textContent =
+            heartRateDevice?.gatt?.connected
+                ? "Disconnect heart rate monitor"
+                : "Connect heart rate monitor";
+    }
+}
+
+async function connectHeartRateMonitor() {
+    try {
+        if (!navigator.bluetooth) {
+            throw new Error("Web Bluetooth is unavailable. Open PACE in Chrome or Edge on a supported device.");
+        }
+
+        ensureHeartRateControls();
+        heartRateConnectButton.disabled = true;
+        setHeartRateConnectionStatus("Connecting...");
+
+        // Clicking the button while connected disconnects only the HR strap, not the trainer.
+        if (heartRateDevice?.gatt?.connected) {
+            heartRateDevice.gatt.disconnect();
+            return;
+        }
+
+        // Reuse a previously selected device when possible; otherwise show the browser picker.
+        if (!heartRateDevice) {
+            heartRateDevice = await navigator.bluetooth.requestDevice({
+                // Only show BLE devices that advertise the standard Heart Rate Service.
+                // This avoids listing unrelated nearby Bluetooth devices.
+                filters: [{ services: [HEART_RATE_SERVICE] }],
+                optionalServices: [HEART_RATE_SERVICE]
+            });
+            heartRateDevice.addEventListener(
+                "gattserverdisconnected",
+                handleHeartRateDisconnect
+            );
+        }
+
+        heartRateServer = await heartRateDevice.gatt.connect();
+        const service = await heartRateServer.getPrimaryService(HEART_RATE_SERVICE);
+        heartRateCharacteristic = await service.getCharacteristic(HEART_RATE_MEASUREMENT);
+
+        heartRateCharacteristic.addEventListener(
+            "characteristicvaluechanged",
+            handleHeartRateMeasurement
+        );
+        await heartRateCharacteristic.startNotifications();
+
+        setHeartRateConnectionStatus(
+            "CONNECTED · " + (heartRateDevice.name || "Heart rate monitor")
+        );
+        console.log("Heart rate monitor connected:", heartRateDevice.name || "Unnamed device");
+
+    } catch (error) {
+        console.error("Heart rate monitor connection error:", error);
+        setHeartRateConnectionStatus("NOT CONNECTED");
+        alert("Could not connect to heart rate monitor: " + error.message);
+    } finally {
+        if (heartRateConnectButton) heartRateConnectButton.disabled = false;
+        if (heartRateDevice?.gatt?.connected) {
+            setHeartRateConnectionStatus(
+                "CONNECTED · " + (heartRateDevice.name || "Heart rate monitor")
+            );
+        }
+    }
+}
+
+function handleHeartRateMeasurement(event) {
+    const data = event.target.value;
+    if (!data || data.byteLength < 2) return;
+
+    const flags = data.getUint8(0);
+    const uses16BitValue = (flags & 0x01) !== 0;
+    if (uses16BitValue && data.byteLength < 3) return;
+
+    const bpm = uses16BitValue
+        ? data.getUint16(1, true)
+        : data.getUint8(1);
+
+    if (!Number.isFinite(bpm) || bpm <= 0 || bpm > 65535) return;
+
+    latestHeartRateBpm = bpm;
+    if (heartRateDisplay) heartRateDisplay.textContent = String(bpm);
+
+    // Heart-rate notifications also refresh the FIT record timeline.
+    recordFitSample();
+}
+
+function handleHeartRateDisconnect() {
+    console.log("Heart rate monitor disconnected.");
+    heartRateServer = null;
+    heartRateCharacteristic = null;
+    latestHeartRateBpm = null;
+    if (heartRateDisplay) heartRateDisplay.textContent = "---";
+    setHeartRateConnectionStatus("HR monitor disconnected");
 }
 
 
@@ -622,16 +777,24 @@ function recordFitSample(force = false) {
             : null,
         cadence: Number.isFinite(latestCadenceRpm)
             ? Math.max(0, Math.min(254, Math.round(latestCadenceRpm)))
+            : null,
+        heartRate: Number.isFinite(latestHeartRateBpm)
+            ? Math.max(1, Math.min(255, Math.round(latestHeartRateBpm)))
             : null
     };
 
-    // Do not add a second record with the same whole-second timestamp.
+    // Merge sensor updates received during the same FIT second instead of dropping HR updates.
     const fitSecond = Math.floor(now / 1000);
     if (fitRecording.samples.length) {
-        const previousSecond = Math.floor(
-            fitRecording.samples[fitRecording.samples.length - 1].timestamp.getTime() / 1000
-        );
-        if (fitSecond <= previousSecond) return;
+        const lastSample = fitRecording.samples[fitRecording.samples.length - 1];
+        const previousSecond = Math.floor(lastSample.timestamp.getTime() / 1000);
+        if (fitSecond < previousSecond) return;
+        if (fitSecond === previousSecond) {
+            if (sample.power !== null) lastSample.power = sample.power;
+            if (sample.cadence !== null) lastSample.cadence = sample.cadence;
+            if (sample.heartRate !== null) lastSample.heartRate = sample.heartRate;
+            return;
+        }
     }
 
     fitRecording.samples.push(sample);
@@ -698,6 +861,9 @@ async function createFitActivityBytes(recording) {
     const cadenceSamples = recording.samples
         .map(sample => sample.cadence)
         .filter(value => Number.isFinite(value));
+    const heartRateSamples = recording.samples
+        .map(sample => sample.heartRate)
+        .filter(value => Number.isFinite(value));
 
     const averagePower = powerSamples.length
         ? Math.round(powerSamples.reduce((sum, value) => sum + value, 0) / powerSamples.length)
@@ -705,6 +871,12 @@ async function createFitActivityBytes(recording) {
     const maximumPower = powerSamples.length ? Math.max(...powerSamples) : undefined;
     const averageCadence = cadenceSamples.length
         ? Math.round(cadenceSamples.reduce((sum, value) => sum + value, 0) / cadenceSamples.length)
+        : undefined;
+    const averageHeartRate = heartRateSamples.length
+        ? Math.round(heartRateSamples.reduce((sum, value) => sum + value, 0) / heartRateSamples.length)
+        : undefined;
+    const maximumHeartRate = heartRateSamples.length
+        ? Math.max(...heartRateSamples)
         : undefined;
 
     // File ID must be the first message in a FIT activity file.
@@ -742,6 +914,7 @@ async function createFitActivityBytes(recording) {
             const record = { timestamp: item.value.timestamp };
             if (item.value.cadence !== null) record.cadence = item.value.cadence;
             if (item.value.power !== null) record.power = item.value.power;
+            if (item.value.heartRate !== null) record.heartRate = item.value.heartRate;
             encoder.onMesg(Profile.MesgNum.RECORD, record);
         }
     }
@@ -756,6 +929,13 @@ async function createFitActivityBytes(recording) {
         const lapCadence = lap.samples
             .map(sample => sample.cadence)
             .filter(value => Number.isFinite(value));
+        const lapHeartRate = lap.samples
+            .map(sample => sample.heartRate)
+            .filter(value => Number.isFinite(value));
+        const lapAverageHeartRate = lapHeartRate.length
+            ? Math.round(lapHeartRate.reduce((sum, value) => sum + value, 0) / lapHeartRate.length)
+            : undefined;
+        const lapMaximumHeartRate = lapHeartRate.length ? Math.max(...lapHeartRate) : undefined;
         const lapAveragePower = lapPower.length
             ? Math.round(lapPower.reduce((sum, value) => sum + value, 0) / lapPower.length)
             : undefined;
@@ -776,6 +956,8 @@ async function createFitActivityBytes(recording) {
             totalElapsedTime: lapElapsedSeconds,
             totalTimerTime: Math.max(0, lap.activeTimerMs / 1000),
             ...(lapAverageCadence === undefined ? {} : { avgCadence: lapAverageCadence }),
+            ...(lapAverageHeartRate === undefined ? {} : { avgHeartRate: lapAverageHeartRate }),
+            ...(lapMaximumHeartRate === undefined ? {} : { maxHeartRate: lapMaximumHeartRate }),
             ...(lapAveragePower === undefined ? {} : { avgPower: lapAveragePower }),
             ...(lapMaximumPower === undefined ? {} : { maxPower: lapMaximumPower }),
             timestamp: lap.endTime
@@ -792,6 +974,8 @@ async function createFitActivityBytes(recording) {
         totalElapsedTime: elapsedSeconds,
         totalTimerTime: timerSeconds,
         ...(averageCadence === undefined ? {} : { avgCadence: averageCadence }),
+        ...(averageHeartRate === undefined ? {} : { avgHeartRate: averageHeartRate }),
+        ...(maximumHeartRate === undefined ? {} : { maxHeartRate: maximumHeartRate }),
         ...(averagePower === undefined ? {} : { avgPower: averagePower }),
         ...(maximumPower === undefined ? {} : { maxPower: maximumPower }),
         firstLapIndex: 0,
@@ -2150,6 +2334,7 @@ savedWorkoutList.addEventListener(
 
 loadSavedWorkouts();
 
+ensureHeartRateControls();
 ensureFitExportPanel();
 
 updateWorkoutSummary();
