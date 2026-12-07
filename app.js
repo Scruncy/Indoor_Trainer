@@ -41,6 +41,14 @@ let fitEncoderModulePromise = null;
 let latestPowerWatts = null;
 let latestCadenceRpm = null;
 
+// Automatically pause structured workouts after 10 seconds without pedalling.
+const CADENCE_AUTO_PAUSE_MS = 10000;
+let cadenceZeroSince = null;
+let cadenceAutoPauseTimer = null;
+let autoPausedByCadence = false;
+let autoPauseTransitionInProgress = false;
+let autoResumeRequested = false;
+
 // Separate BLE heart-rate monitor connection (standard BLE Heart Rate Service).
 let heartRateDevice = null;
 let heartRateServer = null;
@@ -302,8 +310,17 @@ function handleHeartRateMeasurement(event) {
     latestHeartRateBpm = bpm;
     if (heartRateDisplay) heartRateDisplay.textContent = String(bpm);
 
-    // Heart-rate notifications also refresh the FIT record timeline.
+    if (activeStructuredWorkout && structuredWorkoutRunning) {
+        const stats = activeStructuredWorkout.intervalStats[structuredIntervalIndex];
+        if (stats) {
+            stats.heartRateSum = (stats.heartRateSum || 0) + bpm;
+            stats.heartRateSamples = (stats.heartRateSamples || 0) + 1;
+        }
+    }
+
+    // Heart-rate notifications also refresh the FIT record timeline and workout display.
     recordFitSample();
+    renderStructuredWorkout();
 }
 
 function handleHeartRateDisconnect() {
@@ -313,6 +330,88 @@ function handleHeartRateDisconnect() {
     latestHeartRateBpm = null;
     if (heartRateDisplay) heartRateDisplay.textContent = "---";
     setHeartRateConnectionStatus("HR monitor disconnected");
+}
+
+
+// ------------------------------------------------------------
+// AUTOMATIC PAUSE WHEN CADENCE STAYS AT ZERO
+// ------------------------------------------------------------
+
+function clearCadenceAutoPauseDetection() {
+    if (cadenceAutoPauseTimer !== null) {
+        clearTimeout(cadenceAutoPauseTimer);
+        cadenceAutoPauseTimer = null;
+    }
+    cadenceZeroSince = null;
+}
+
+function removeZeroCadencePowerFromWorkout(zeroCadenceStartedAt) {
+    if (!activeStructuredWorkout || !Number.isFinite(zeroCadenceStartedAt)) {
+        return;
+    }
+
+    // Remove every power reading from the start of the zero-cadence period,
+    // not just the FIT samples. These readings also feed PACE's displayed
+    // interval and overall average power calculations.
+    activeStructuredWorkout.intervalStats.forEach(stats => {
+        if (!Array.isArray(stats.powerReadings)) return;
+
+        stats.powerReadings = stats.powerReadings.filter(
+            reading => reading.timestamp < zeroCadenceStartedAt
+        );
+        stats.powerSum = stats.powerReadings.reduce(
+            (sum, reading) => sum + reading.power, 0
+        );
+        stats.powerSamples = stats.powerReadings.length;
+    });
+}
+
+function handleCadenceForAutomaticPause(cadence) {
+    if (!activeStructuredWorkout) return;
+
+    if (cadence > 0) {
+        clearCadenceAutoPauseDetection();
+
+        if (autoPausedByCadence) {
+            if (autoPauseTransitionInProgress) {
+                // Wait for stop/free-ride commands to finish before sending resume commands.
+                autoResumeRequested = true;
+            } else if (!structuredWorkoutRunning) {
+                resumeStructuredWorkout().catch(error => {
+                    console.error("Automatic workout resume failed:", error);
+                });
+            }
+        }
+        return;
+    }
+
+    if (cadence !== 0 || !structuredWorkoutRunning ||
+        cadenceAutoPauseTimer !== null || autoPausedByCadence) {
+        return;
+    }
+
+    cadenceZeroSince = Date.now();
+    const detectedZeroSince = cadenceZeroSince;
+
+    cadenceAutoPauseTimer = setTimeout(() => {
+        cadenceAutoPauseTimer = null;
+
+        if (
+            !activeStructuredWorkout ||
+            !structuredWorkoutRunning ||
+            latestCadenceRpm !== 0 ||
+            cadenceZeroSince !== detectedZeroSince
+        ) {
+            return;
+        }
+
+        pauseStructuredWorkout({
+            automatic: true,
+            effectivePauseTime: detectedZeroSince
+        }).catch(error => {
+            console.error("Automatic workout pause failed:", error);
+        });
+    }, CADENCE_AUTO_PAUSE_MS);
 }
 
 
@@ -615,6 +714,10 @@ async function connectTrainer() {
 
 
 function handleDisconnect() {
+    clearCadenceAutoPauseDetection();
+    autoPausedByCadence = false;
+    autoPauseTransitionInProgress = false;
+    autoResumeRequested = false;
     console.log("Trainer disconnected.");
 
     trainerServer = null;
@@ -804,16 +907,39 @@ function recordFitSample(force = false) {
     fitRecording.lastSampleAt = now;
 }
 
-function pauseFitRecording() {
+function pauseFitRecording(effectivePauseTime = Date.now(), discardSamplesFrom = null) {
     if (!fitRecording || !fitRecording.active) return;
 
-    recordFitSample(true);
-    const now = Date.now();
-    if (fitRecording.activeSegmentStartedAt !== null) {
-        fitRecording.activeTimerMs += now - fitRecording.activeSegmentStartedAt;
+    if (discardSamplesFrom === null) {
+        // Manual pause: retain the final sample at the moment the user pressed Pause.
+        recordFitSample(true);
+    } else {
+        // Automatic pause: remove the 10-second zero-cadence detection window.
+        fitRecording.samples = fitRecording.samples.filter(
+            sample => sample.timestamp.getTime() < discardSamplesFrom
+        );
+        if (fitRecording.currentLap) {
+            fitRecording.currentLap.samples =
+                fitRecording.currentLap.samples.filter(
+                    sample => sample.timestamp.getTime() < discardSamplesFrom
+                );
+        }
+        fitRecording.lastSampleAt = fitRecording.samples.length
+            ? fitRecording.samples[fitRecording.samples.length - 1].timestamp.getTime()
+            : 0;
     }
-    if (fitRecording.currentLap && fitRecording.currentLap.activeSegmentStartedAt !== null) {
-        fitRecording.currentLap.activeTimerMs += now - fitRecording.currentLap.activeSegmentStartedAt;
+
+    const now = effectivePauseTime;
+    if (fitRecording.activeSegmentStartedAt !== null) {
+        fitRecording.activeTimerMs += Math.max(
+            0, now - fitRecording.activeSegmentStartedAt
+        );
+    }
+    if (fitRecording.currentLap &&
+        fitRecording.currentLap.activeSegmentStartedAt !== null) {
+        fitRecording.currentLap.activeTimerMs += Math.max(
+            0, now - fitRecording.currentLap.activeSegmentStartedAt
+        );
         fitRecording.currentLap.activeSegmentStartedAt = null;
     }
     fitRecording.activeSegmentStartedAt = null;
@@ -888,10 +1014,49 @@ async function createFitActivityBytes(recording) {
         timeCreated: start
     });
 
+    // Fill gaps in the power stream while the workout timer is running.
+    // Garmin Connect calculates Max Average Power over elapsed time and can
+    // treat seconds with no FIT power record as zero. Carrying the last known
+    // power forward for missing seconds prevents sensor-reporting gaps from
+    // artificially lowering the 20-minute maximum average. Actual timer pauses
+    // are not filled: Garmin should continue to treat paused time as zero.
+    const fitSamplesForExport = [];
+    const orderedSamples = [...recording.samples].sort(
+        (a, b) => a.timestamp.getTime() - b.timestamp.getTime()
+    );
+
+    orderedSamples.forEach((sample, index) => {
+        fitSamplesForExport.push(sample);
+        const nextSample = orderedSamples[index + 1];
+        if (!nextSample || !Number.isFinite(sample.power)) return;
+
+        const sampleTime = sample.timestamp.getTime();
+        const nextSampleTime = nextSample.timestamp.getTime();
+        if (nextSampleTime - sampleTime <= 1500) return;
+
+        const timerStoppedBetweenSamples = recording.events.some(event =>
+            event.eventType === 1 &&
+            event.timestamp.getTime() > sampleTime &&
+            event.timestamp.getTime() < nextSampleTime
+        );
+        if (timerStoppedBetweenSamples) return;
+
+        for (let missingTime = sampleTime + 1000;
+             missingTime < nextSampleTime - 250;
+             missingTime += 1000) {
+            fitSamplesForExport.push({
+                timestamp: new Date(missingTime),
+                power: sample.power,
+                cadence: null,
+                heartRate: null
+            });
+        }
+    });
+
     // Timer events and sensor records are written in timestamp order.
     const timeline = [];
     recording.events.forEach(event => timeline.push({ kind: "event", value: event }));
-    recording.samples.forEach(sample => timeline.push({ kind: "record", value: sample }));
+    fitSamplesForExport.forEach(sample => timeline.push({ kind: "record", value: sample }));
     timeline.sort((a, b) => {
         const timeDifference = a.value.timestamp - b.value.timestamp;
         if (timeDifference !== 0) return timeDifference;
@@ -1080,6 +1245,7 @@ function decodeBikeData(event) {
         latestCadenceRpm = cadence;
 
         cadenceDisplay.textContent = cadence.toFixed(0);
+        handleCadenceForAutomaticPause(cadence);
 
         if (activeStructuredWorkout && structuredWorkoutRunning) {
             const stats =
@@ -1123,6 +1289,13 @@ function decodeBikeData(event) {
             if (stats) {
                 stats.powerSum += power;
                 stats.powerSamples++;
+                if (!Array.isArray(stats.powerReadings)) {
+                    stats.powerReadings = [];
+                }
+                stats.powerReadings.push({
+                    timestamp: Date.now(),
+                    power
+                });
             }
         }
 
@@ -1579,17 +1752,22 @@ function getWorkoutOverallAverages(workout) {
         result.powerSamples += intervalStats.powerSamples || 0;
         result.cadenceSum += intervalStats.cadenceSum || 0;
         result.cadenceSamples += intervalStats.cadenceSamples || 0;
+        result.heartRateSum += intervalStats.heartRateSum || 0;
+        result.heartRateSamples += intervalStats.heartRateSamples || 0;
         return result;
     }, {
         powerSum: 0,
         powerSamples: 0,
         cadenceSum: 0,
-        cadenceSamples: 0
+        cadenceSamples: 0,
+        heartRateSum: 0,
+        heartRateSamples: 0
     });
 
     return {
         power: getIntervalAverage(totals.powerSum, totals.powerSamples),
-        cadence: getIntervalAverage(totals.cadenceSum, totals.cadenceSamples)
+        cadence: getIntervalAverage(totals.cadenceSum, totals.cadenceSamples),
+        heartRate: getIntervalAverage(totals.heartRateSum, totals.heartRateSamples)
     };
 }
 
@@ -1806,12 +1984,19 @@ function renderStructuredWorkout() {
 
         overallStatistics.appendChild(overallPower);
         overallStatistics.appendChild(overallCadence);
+
+        const overallHeartRate = document.createElement("div");
+        const overallHeartRateLabel = document.createElement("small");
+        const overallHeartRateValue = document.createElement("strong");
+        overallHeartRateLabel.textContent = "OVERALL AVERAGE HR";
+        overallHeartRate.append(overallHeartRateLabel, overallHeartRateValue);
+        overallStatistics.appendChild(overallHeartRate);
+
         workoutIntervalDisplay.appendChild(overallStatistics);
 
         workout.intervals.forEach((interval, index) => {
             const card = document.createElement("div");
             card.className = "workout-interval";
-
             const title = document.createElement("h4");
             card.appendChild(title);
 
@@ -1861,6 +2046,9 @@ function renderStructuredWorkout() {
             durationLabel.appendChild(durationInput);
             card.appendChild(durationLabel);
 
+
+
+
             const intervalTime = document.createElement("div");
             intervalTime.className = "structured-interval-time";
             const intervalTimeLabel = document.createElement("small");
@@ -1869,6 +2057,146 @@ function renderStructuredWorkout() {
             intervalTime.appendChild(intervalTimeLabel);
             intervalTime.appendChild(intervalTimeValue);
             card.appendChild(intervalTime);
+
+            // Live HR and total workout progress directly below Duration.
+            const footer = document.createElement("div");
+            footer.className = "interval-live-progress-footer";
+
+            footer.style.cssText = `
+                display: grid;
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+                width: 100%;
+                box-sizing: border-box;
+                gap: 12px;
+                margin: 14px 0 16px 0;
+                align-self: stretch;
+            `;
+
+            const liveHeartRate = document.createElement("div");
+            liveHeartRate.className = "interval-live-heart-rate";
+
+            liveHeartRate.style.cssText = `
+                display: flex;
+                flex-direction: column;
+                justify-content: center;
+                gap: 7px;
+                min-width: 112px;
+                padding: 12px 15px;
+                box-sizing: border-box;
+                border: 1px solid var(--border-color, rgba(127,127,127,0.2));
+                border-radius: 12px;
+                background: var(--surface-secondary, rgba(127,127,127,0.06));
+            `;
+
+            const liveHeartRateLabel = document.createElement("small");
+            liveHeartRateLabel.textContent = "♥  LIVE HR";
+            liveHeartRateLabel.style.cssText = `
+                font-size: 11px;
+                font-weight: 600;
+                letter-spacing: 0.7px;
+                color: var(--text-secondary, #888);
+            `;
+
+            const liveHeartRateValue = document.createElement("strong");
+            liveHeartRateValue.textContent = "--- BPM";
+            liveHeartRateValue.style.cssText = `
+                font-size: 15px;
+                line-height: 1.2;
+                font-weight: 650;
+                font-variant-numeric: tabular-nums;
+            `;
+
+            liveHeartRate.append(liveHeartRateLabel, liveHeartRateValue);
+
+            const progressPanel = document.createElement("div");
+            progressPanel.className = "interval-total-progress";
+
+            progressPanel.style.cssText = `
+                display: flex;
+                flex-direction: column;
+                justify-content: center;
+                gap: 4px;
+                width: 145px;
+                min-width: 130px;
+                padding: 6px 8px;
+                box-sizing: border-box;
+                border: 1px solid var(--border-color, rgba(127,127,127,0.2));
+                border-radius: 8px;
+                background: var(--surface-secondary, rgba(127,127,127,0.06));
+                font-size: 12px;
+            `;
+
+            const progressHeader = document.createElement("div");
+            progressHeader.style.cssText = `
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                gap: 10px;
+            `;
+
+            const progressLabel = document.createElement("small");
+            progressLabel.textContent = "TOTAL WORKOUT";
+            progressLabel.style.cssText = `
+                font-size: 11px;
+                font-weight: 600;
+                letter-spacing: 0.7px;
+                color: var(--text-secondary, #888);
+            `;
+
+            const progressText = document.createElement("strong");
+            progressText.className = "interval-total-progress-text";
+            progressText.textContent = "0%";
+            progressText.style.cssText = `
+                font-size: 15px;
+                font-variant-numeric: tabular-nums;
+            `;
+
+            progressHeader.append(progressLabel, progressText);
+
+            const progressTrack = document.createElement("div");
+            progressTrack.style.cssText = `
+                height: 5px;
+                width: 100%;
+                overflow: hidden;
+                border-radius: 999px;
+                background: rgba(127,127,127,0.2);
+            `;
+
+            const progressFill = document.createElement("div");
+            progressFill.className = "interval-total-progress-fill";
+            progressFill.style.cssText = `
+                height: 100%;
+                width: 0%;
+                border-radius: inherit;
+                background: var(--accent-color, #16a085);
+                transition: width 180ms linear;
+            `;
+
+            progressTrack.appendChild(progressFill);
+            progressPanel.append(progressHeader, progressTrack);
+
+            intervalTime.style.cssText += `
+                width: 100%;
+                min-width: 0;
+                box-sizing: border-box;
+            `;
+
+            liveHeartRate.style.cssText += `
+                width: 100%;
+                min-width: 0;
+                box-sizing: border-box;
+            `;
+
+            progressPanel.style.cssText += `
+                width: 100%;
+                min-width: 0;
+                box-sizing: border-box;
+            `;
+
+            footer.append(intervalTime, liveHeartRate, progressPanel);
+
+            // Add directly below Duration.
+            card.appendChild(footer);
 
             const statistics = document.createElement("div");
             statistics.className = "interval-statistics";
@@ -1887,9 +2215,18 @@ function renderStructuredWorkout() {
             cadence.appendChild(cadenceLabel);
             cadence.appendChild(cadenceValue);
 
+            const heartRate = document.createElement("div");
+            const heartRateLabel = document.createElement("small");
+            const heartRateValue = document.createElement("strong");
+            heartRateLabel.textContent = "AVERAGE HR";
+            heartRate.append(heartRateLabel, heartRateValue);
+
             statistics.appendChild(power);
             statistics.appendChild(cadence);
+            statistics.appendChild(heartRate);
             card.appendChild(statistics);
+
+
             workoutIntervalDisplay.appendChild(card);
         });
 
@@ -1907,6 +2244,9 @@ function renderStructuredWorkout() {
     );
     overallValues[0].textContent = overallAverages.power + " W";
     overallValues[1].textContent = overallAverages.cadence + " RPM";
+    overallValues[2].textContent = overallAverages.heartRate > 0
+        ? overallAverages.heartRate + " BPM"
+        : "--";
 
     const cards = workoutIntervalDisplay.querySelectorAll(
         ".workout-interval"
@@ -1927,6 +2267,34 @@ function renderStructuredWorkout() {
             Boolean(workout.completed) ||
             (Boolean(activeStructuredWorkout) && index < structuredIntervalIndex)
         );
+        const footer = card.querySelector(".interval-live-progress-footer");
+        const selectedProgressCard =
+            activeStructuredWorkout &&
+            !workout.completed &&
+            index === structuredIntervalIndex;
+        footer.style.display = selectedProgressCard ? "grid" : "none";
+        footer.style.gridTemplateColumns = "2fr 1fr 1fr";
+        footer.style.gridColumn = "1 / -1";
+        footer.style.width = "100%";
+        footer.style.maxWidth = "100%";
+        footer.style.boxSizing = "border-box";
+        footer.style.justifyContent = "stretch";
+        footer.querySelectorAll(
+    ".interval-live-heart-rate, .interval-total-progress, .structured-interval-time"
+        ).forEach(panel => {
+            panel.style.width = "100%";
+            panel.style.minWidth = "0";
+            panel.style.maxWidth = "none";
+            panel.style.boxSizing = "border-box";
+        });
+        const liveValue = footer.querySelector(".interval-live-heart-rate strong");
+        liveValue.textContent = latestHeartRateBpm === null
+            ? "--- BPM"
+            : latestHeartRateBpm + " BPM";
+        const progressText = footer.querySelector(".interval-total-progress-text");
+        const progressFill = footer.querySelector(".interval-total-progress-fill");
+        progressText.textContent = progress + "%";
+        progressFill.style.width = progress + "%";
 
         card.querySelector("h4").textContent =
             "Interval " + (index + 1) +
@@ -1958,6 +2326,9 @@ function renderStructuredWorkout() {
             : "--";
         values[1].textContent = stats
             ? getIntervalAverage(stats.cadenceSum, stats.cadenceSamples) + " RPM"
+            : "--";
+        values[2].textContent = stats && stats.heartRateSamples
+            ? getIntervalAverage(stats.heartRateSum, stats.heartRateSamples) + " BPM"
             : "--";
     });
 }
@@ -1998,14 +2369,22 @@ async function startStructuredWorkout(workout) {
             throw new Error("This workout contains an invalid interval.");
         }
 
+        clearCadenceAutoPauseDetection();
+        autoPausedByCadence = false;
+        autoPauseTransitionInProgress = false;
+        autoResumeRequested = false;
+
         activeStructuredWorkout = {
             name: workout.name,
             intervals: copiedIntervals,
             intervalStats: copiedIntervals.map(() => ({
                 powerSum: 0,
                 powerSamples: 0,
+                powerReadings: [],
                 cadenceSum: 0,
-                cadenceSamples: 0
+                cadenceSamples: 0,
+                heartRateSum: 0,
+                heartRateSamples: 0
             })),
             completed: false
         };
@@ -2037,6 +2416,17 @@ async function startStructuredWorkout(workout) {
 
         setWorkoutState("running");
 
+        // Automatically scroll to Training 1 when the workout starts.
+        const firstIntervalCard = workoutIntervalDisplay.querySelector(
+            ".workout-interval"
+        );
+
+        if (firstIntervalCard) {
+            firstIntervalCard.scrollIntoView({
+                behavior: "smooth",
+                block: "center"
+            });
+        }
         console.log("Structured workout started:", workout.name);
 
     } catch (error) {
@@ -2053,16 +2443,25 @@ async function startStructuredWorkout(workout) {
 }
 
 
-async function pauseStructuredWorkout() {
+async function pauseStructuredWorkout(options = {}) {
     try {
         if (!activeStructuredWorkout || !structuredWorkoutRunning) {
             return;
         }
 
+        const automatic = options.automatic === true;
         const now = Date.now();
+        const effectivePauseTime = automatic
+            ? Math.min(now, options.effectivePauseTime || now)
+            : now;
 
-        const intervalElapsed =
-            now - structuredIntervalStartedAt;
+        // Keep interval timing correct if zero cadence began just before an interval
+        // boundary. The overall session/FIT pause can still be backdated.
+        const intervalPauseTime = Math.max(
+            structuredIntervalStartedAt ?? effectivePauseTime,
+            effectivePauseTime
+        );
+        const intervalElapsed = intervalPauseTime - structuredIntervalStartedAt;
 
         structuredIntervalRemainingMs = Math.max(
             0,
@@ -2070,23 +2469,45 @@ async function pauseStructuredWorkout() {
         );
 
         sessionElapsedBeforePause +=
-            (now - sessionStartedAt) / 1000;
+            Math.max(0, effectivePauseTime - sessionStartedAt) / 1000;
 
         sessionStartedAt = null;
-        pauseFitRecording();
+        if (automatic) {
+            removeZeroCadencePowerFromWorkout(effectivePauseTime);
+        }
+
+        pauseFitRecording(
+            effectivePauseTime,
+            automatic ? effectivePauseTime : null
+        );
         structuredIntervalStartedAt = null;
         structuredWorkoutRunning = false;
+
+        if (automatic) {
+            autoPausedByCadence = true;
+            autoPauseTransitionInProgress = true;
+            autoResumeRequested = false;
+        }
 
         await stopTrainer();
         await switchToFreeRide();
 
         setWorkoutState("paused");
-
         renderStructuredWorkout();
 
-        console.log("Workout paused.");
+        console.log(automatic
+            ? "Workout automatically paused after 10 seconds at zero cadence."
+            : "Workout paused.");
 
+        if (automatic) {
+            autoPauseTransitionInProgress = false;
+            if (autoResumeRequested && latestCadenceRpm > 0) {
+                autoResumeRequested = false;
+                await resumeStructuredWorkout();
+            }
+        }
     } catch (error) {
+        autoPauseTransitionInProgress = false;
         showError(error.message);
     }
 }
@@ -2111,6 +2532,9 @@ async function resumeStructuredWorkout() {
         structuredIntervalStartedAt = Date.now();
         sessionStartedAt = Date.now();
         structuredWorkoutRunning = true;
+        autoPausedByCadence = false;
+        autoResumeRequested = false;
+        clearCadenceAutoPauseDetection();
         resumeFitRecording();
 
         setWorkoutState("running");
@@ -2157,6 +2581,16 @@ async function advanceStructuredInterval() {
 
         renderStructuredWorkout();
 
+        // Bring the newly started interval into view without repeatedly
+        // scrolling during the normal 200 ms workout display refresh.
+        const intervalCards = workoutIntervalDisplay.querySelectorAll(
+            ".workout-interval"
+        );
+        const activeCard = intervalCards[structuredIntervalIndex];
+        if (activeCard) {
+            activeCard.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+
         console.log(
             "Starting interval",
             structuredIntervalIndex + 1,
@@ -2176,6 +2610,10 @@ async function advanceStructuredInterval() {
 
 
 async function finishStructuredWorkout() {
+    clearCadenceAutoPauseDetection();
+    autoPausedByCadence = false;
+    autoPauseTransitionInProgress = false;
+    autoResumeRequested = false;
     if (!activeStructuredWorkout) {
         return;
     }
@@ -2218,6 +2656,10 @@ async function finishStructuredWorkout() {
 
 
 async function stopStructuredWorkout() {
+    clearCadenceAutoPauseDetection();
+    autoPausedByCadence = false;
+    autoPauseTransitionInProgress = false;
+    autoResumeRequested = false;
     if (!activeStructuredWorkout) {
         return;
     }
@@ -2350,4 +2792,3 @@ updateButtonStates();
 ticker = setInterval(updateWorkoutTimer, 200);
 
 console.log("SCRUNCY app.js loaded successfully.");
-

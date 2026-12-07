@@ -798,3 +798,22 @@ button:focus-visible {
         grid-column: 1;
     }
 }
+
+/* Structured workout footer — active training only */
+#workoutIntervalDisplay .workout-interval .interval-live-progress-footer {
+    grid-column: 1 / -1;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    gap: 12px;
+}
+
+#workoutIntervalDisplay .workout-interval .interval-live-progress-footer > * {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+}
