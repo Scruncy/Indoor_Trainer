@@ -350,10 +350,19 @@ function removeZeroCadencePowerFromWorkout(zeroCadenceStartedAt) {
         return;
     }
 
-    // Remove every power reading from the start of the zero-cadence period,
-    // not just the FIT samples. These readings also feed PACE's displayed
-    // interval and overall average power calculations.
+    // Remove every power and cadence reading from the start of the
+    // zero-cadence period, so the on-screen averages match the FIT file.
     activeStructuredWorkout.intervalStats.forEach(stats => {
+        if (Array.isArray(stats.cadenceReadings)) {
+            stats.cadenceReadings = stats.cadenceReadings.filter(
+                reading => reading.timestamp < zeroCadenceStartedAt
+            );
+            stats.cadenceSum = stats.cadenceReadings.reduce(
+                (sum, reading) => sum + reading.cadence, 0
+            );
+            stats.cadenceSamples = stats.cadenceReadings.length;
+        }
+
         if (!Array.isArray(stats.powerReadings)) return;
 
         stats.powerReadings = stats.powerReadings.filter(
@@ -1212,6 +1221,13 @@ function decodeBikeData(event) {
             if (stats) {
                 stats.cadenceSum += cadence;
                 stats.cadenceSamples++;
+                if (!Array.isArray(stats.cadenceReadings)) {
+                    stats.cadenceReadings = [];
+                }
+                stats.cadenceReadings.push({
+                    timestamp: Date.now(),
+                    cadence
+                });
             }
         }
 
@@ -2341,6 +2357,7 @@ async function startStructuredWorkout(workout) {
                 powerReadings: [],
                 cadenceSum: 0,
                 cadenceSamples: 0,
+                cadenceReadings: [],
                 heartRateSum: 0,
                 heartRateSamples: 0
             })),
