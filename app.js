@@ -817,6 +817,7 @@ function beginFitRecording(workoutName) {
         events: [],
         laps: [],
         currentLap: null,
+        nextSecond: null,
         active: true,
         lastSampleAt: 0,
         activeTimerMs: 0,
@@ -825,7 +826,6 @@ function beginFitRecording(workoutName) {
 
     fitRecording.events.push({ timestamp: startTime, eventType: 0 });
     startFitLap(0);
-    recordFitSample(true);
     console.log("FIT recording started.");
 }
 
@@ -863,48 +863,42 @@ function closeFitLap(endTime = new Date()) {
     fitRecording.currentLap = null;
 }
 
-function recordFitSample(force = false) {
-    if (!fitRecording || !fitRecording.active || !structuredWorkoutRunning) {
-        return;
-    }
+function recordFitSample() {
+    if (!fitRecording || !fitRecording.active || !structuredWorkoutRunning) return;
 
-    const now = Date.now();
-    if (!force && now - fitRecording.lastSampleAt < 1000) {
-        return;
-    }
-
-    const sample = {
-        timestamp: new Date(now),
+    const nowSecond = Math.floor(Date.now() / 1000);
+    const values = {
         power: Number.isFinite(latestPowerWatts)
-            ? Math.max(0, Math.min(65534, Math.round(latestPowerWatts)))
-            : null,
+            ? Math.max(0, Math.min(65534, Math.round(latestPowerWatts))) : null,
         cadence: Number.isFinite(latestCadenceRpm)
-            ? Math.max(0, Math.min(254, Math.round(latestCadenceRpm)))
-            : null,
+            ? Math.max(0, Math.min(254, Math.round(latestCadenceRpm))) : null,
         heartRate: Number.isFinite(latestHeartRateBpm)
-            ? Math.max(1, Math.min(255, Math.round(latestHeartRateBpm)))
-            : null
+            ? Math.max(1, Math.min(255, Math.round(latestHeartRateBpm))) : null
     };
 
-    // Merge sensor updates received during the same FIT second instead of dropping HR updates.
-    const fitSecond = Math.floor(now / 1000);
-    if (fitRecording.samples.length) {
-        const lastSample = fitRecording.samples[fitRecording.samples.length - 1];
-        const previousSecond = Math.floor(lastSample.timestamp.getTime() / 1000);
-        if (fitSecond < previousSecond) return;
-        if (fitSecond === previousSecond) {
-            if (sample.power !== null) lastSample.power = sample.power;
-            if (sample.cadence !== null) lastSample.cadence = sample.cadence;
-            if (sample.heartRate !== null) lastSample.heartRate = sample.heartRate;
-            return;
-        }
+    const samples = fitRecording.samples;
+    const last = samples[samples.length - 1];
+
+    // Same second: just refresh the values (e.g. a late HR update).
+    if (last && Math.floor(last.timestamp.getTime() / 1000) >= nowSecond) {
+        if (values.power !== null) last.power = values.power;
+        if (values.cadence !== null) last.cadence = values.cadence;
+        if (values.heartRate !== null) last.heartRate = values.heartRate;
+        return;
     }
 
-    fitRecording.samples.push(sample);
-    if (fitRecording.currentLap) {
-        fitRecording.currentLap.samples.push(sample);
+    // Write one record for every whole second since the last one (never across
+    // a pause: nextSecond is reset to null on pause/resume). Gaps over 5 s are
+    // left as real gaps instead of inventing data.
+    let from = fitRecording.nextSecond;
+    if (from === null || nowSecond - from > 5) from = nowSecond;
+
+    for (let s = from; s <= nowSecond; s++) {
+        const sample = { timestamp: new Date(s * 1000), ...values };
+        samples.push(sample);
+        if (fitRecording.currentLap) fitRecording.currentLap.samples.push(sample);
     }
-    fitRecording.lastSampleAt = now;
+    fitRecording.nextSecond = nowSecond + 1;
 }
 
 function pauseFitRecording(effectivePauseTime = Date.now(), discardSamplesFrom = null) {
@@ -915,18 +909,16 @@ function pauseFitRecording(effectivePauseTime = Date.now(), discardSamplesFrom =
         recordFitSample(true);
     } else {
         // Automatic pause: remove the 10-second zero-cadence detection window.
+        const cutoffSecond = Math.floor(discardSamplesFrom / 1000);
         fitRecording.samples = fitRecording.samples.filter(
-            sample => sample.timestamp.getTime() < discardSamplesFrom
+            sample => Math.floor(sample.timestamp.getTime() / 1000) < cutoffSecond
         );
         if (fitRecording.currentLap) {
             fitRecording.currentLap.samples =
                 fitRecording.currentLap.samples.filter(
-                    sample => sample.timestamp.getTime() < discardSamplesFrom
+                    sample => Math.floor(sample.timestamp.getTime() / 1000) < cutoffSecond
                 );
         }
-        fitRecording.lastSampleAt = fitRecording.samples.length
-            ? fitRecording.samples[fitRecording.samples.length - 1].timestamp.getTime()
-            : 0;
     }
 
     const now = effectivePauseTime;
@@ -943,6 +935,7 @@ function pauseFitRecording(effectivePauseTime = Date.now(), discardSamplesFrom =
         fitRecording.currentLap.activeSegmentStartedAt = null;
     }
     fitRecording.activeSegmentStartedAt = null;
+    fitRecording.nextSecond = null
     fitRecording.events.push({ timestamp: new Date(now), eventType: 1 });
 }
 
@@ -955,7 +948,7 @@ function resumeFitRecording() {
         fitRecording.currentLap.activeSegmentStartedAt = now;
     }
     fitRecording.events.push({ timestamp: new Date(now), eventType: 0 });
-    recordFitSample(true);
+    fitRecording.nextSecond = null
 }
 
 async function createFitActivityBytes(recording) {
@@ -1014,59 +1007,22 @@ async function createFitActivityBytes(recording) {
         timeCreated: start
     });
 
-    // Fill gaps in the power stream while the workout timer is running.
-    // Garmin Connect calculates Max Average Power over elapsed time and can
-    // treat seconds with no FIT power record as zero. Carrying the last known
-    // power forward for missing seconds prevents sensor-reporting gaps from
-    // artificially lowering the 20-minute maximum average. Actual timer pauses
-    // are not filled: Garmin should continue to treat paused time as zero.
-    const fitSamplesForExport = [];
-    const orderedSamples = [...recording.samples].sort(
-        (a, b) => a.timestamp.getTime() - b.timestamp.getTime()
-    );
+    const bySecond = new Map();
+    recording.samples.forEach(s =>
+        bySecond.set(Math.floor(s.timestamp.getTime() / 1000), s));
+    const fitSamplesForExport = [...bySecond.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([, s]) => s);
 
-    orderedSamples.forEach((sample, index) => {
-        fitSamplesForExport.push(sample);
-        const nextSample = orderedSamples[index + 1];
-        if (!nextSample || !Number.isFinite(sample.power)) return;
-
-        const sampleTime = sample.timestamp.getTime();
-        const nextSampleTime = nextSample.timestamp.getTime();
-        if (nextSampleTime - sampleTime <= 1500) return;
-
-        const timerStoppedBetweenSamples = recording.events.some(event =>
-            event.eventType === 1 &&
-            event.timestamp.getTime() > sampleTime &&
-            event.timestamp.getTime() < nextSampleTime
-        );
-        if (timerStoppedBetweenSamples) return;
-
-        for (let missingTime = sampleTime + 1000;
-             missingTime < nextSampleTime - 250;
-             missingTime += 1000) {
-            fitSamplesForExport.push({
-                timestamp: new Date(missingTime),
-                power: sample.power,
-                cadence: null,
-                heartRate: null
-            });
-        }
-    });
 
     // Timer events and sensor records are written in timestamp order.
     const timeline = [];
     recording.events.forEach(event => timeline.push({ kind: "event", value: event }));
     fitSamplesForExport.forEach(sample => timeline.push({ kind: "record", value: sample }));
-    timeline.sort((a, b) => {
-        const timeDifference = a.value.timestamp - b.value.timestamp;
-        if (timeDifference !== 0) return timeDifference;
-        // At the same timestamp, write a final sensor record before timer-stop.
-        if (a.kind === "event" && a.value.eventType === 0) return -1;
-        if (b.kind === "event" && b.value.eventType === 0) return 1;
-        if (a.kind === "event" && a.value.eventType === 1) return 1;
-        if (b.kind === "event" && b.value.eventType === 1) return -1;
-        return 0;
-    });
+    const sec = item => Math.floor(item.value.timestamp.getTime() / 1000);
+    const rank = item => item.kind === "record" ? 1
+        : (item.value.eventType === 0 ? 0 : 2);
+    timeline.sort((a, b) => (sec(a) - sec(b)) || (rank(a) - rank(b)));
 
     for (const item of timeline) {
         if (item.kind === "event") {
@@ -1119,6 +1075,7 @@ async function createFitActivityBytes(recording) {
             eventType: 1, // stop
             startTime: lap.startTime,
             totalElapsedTime: lapElapsedSeconds,
+            totalMovingTime: Math.max(0, lap.activeTimerMs / 1000),
             totalTimerTime: Math.max(0, lap.activeTimerMs / 1000),
             ...(lapAverageCadence === undefined ? {} : { avgCadence: lapAverageCadence }),
             ...(lapAverageHeartRate === undefined ? {} : { avgHeartRate: lapAverageHeartRate }),
@@ -1137,6 +1094,7 @@ async function createFitActivityBytes(recording) {
         sport: 2,
         subSport: 6,
         totalElapsedTime: elapsedSeconds,
+        totalMovingTime: timerSeconds,
         totalTimerTime: timerSeconds,
         ...(averageCadence === undefined ? {} : { avgCadence: averageCadence }),
         ...(averageHeartRate === undefined ? {} : { avgHeartRate: averageHeartRate }),
@@ -2703,6 +2661,7 @@ async function updateWorkoutTimer() {
     if (!activeStructuredWorkout || !structuredWorkoutRunning) {
         return;
     }
+    recordFitSample();
 
     const elapsedSinceIntervalStart =
         Date.now() - structuredIntervalStartedAt;
