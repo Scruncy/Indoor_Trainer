@@ -14,27 +14,48 @@
 
     <header>
         <div class="logo">SCRUNCY<span>.</span></div>
-        <div class="connection">
-            <span class="status-dot"></span>
-            <span id="connectionStatus">NOT CONNECTED</span>
+        <nav class="main-nav" aria-label="Sections">
+            <button type="button" class="nav-tab active" data-nav="ride">Ride</button>
+            <button type="button" class="nav-tab" data-nav="workouts">Workouts</button>
+            <button type="button" class="nav-tab" data-nav="builder">Builder</button>
+        </nav>
+
+        <div class="header-right">
+            <label class="ftp-box">
+                FTP
+                <input type="number" id="ftpInput" min="50" max="600" step="1" value="200" aria-label="Your FTP in watts">
+                W
+            </label>
+            <div class="connection">
+                <span class="status-dot"></span>
+                <span id="connectionStatus">NOT CONNECTED</span>
+            </div>
         </div>
     </header>
 
     <main>
 
-        <section class="welcome">
+        <section class="welcome" data-view="ride">
             <div>
                 <p class="eyebrow">INDOOR CYCLING PLATFORM</p>
                 <h1>Your ride.<br><span>Your pace.</span></h1>
                 <p class="subtitle">Your personal smart trainer dashboard.</p>
             </div>
 
-            <button class="connect-button" id="connectButton">
-                Connect trainer
-            </button>
+            <div class="connect-buttons">
+                <button class="connect-button" id="connectButton">
+                    Connect trainer
+                </button>
+                <div class="hr-connect">
+                    <button type="button" class="connect-button hr-button" id="connectHeartRateButton">
+                        Connect heart rate monitor
+                    </button>
+                    <span id="heartRateConnectionStatus" class="hr-status" aria-live="polite">HR monitor not connected</span>
+                </div>
+            </div>
         </section>
 
-        <section class="dashboard">
+        <section class="dashboard" data-view="ride">
 
             <div class="card power-card">
                 <p class="card-label">CURRENT POWER</p>
@@ -95,7 +116,7 @@
         </section>
 
 
-        <section class="card controls-card">
+        <section class="card controls-card" data-view="ride">
 
             <div class="section-heading">
                 <div>
@@ -118,11 +139,18 @@
                     <p class="card-label">WORKOUT PROGRESS</p>
                     <h3 id="workoutProgress">0%</h3>
                 </div>
+
+                <div>
+                    <p class="card-label">CALORIES</p>
+                    <h3 id="sessionCalories">--</h3>
+                </div>
             </div>
 
             <div class="workout-progress-track">
                 <div id="workoutProgressBar"></div>
             </div>
+
+            <div id="workoutProfileHome" class="profile-bars profile-large home-profile view-hidden"></div>
 
             <div id="workoutIntervalDisplay">
                 <p class="card-description">
@@ -144,12 +172,142 @@
                 </button>
             </div>
 
+            <div class="target-adjust">
+                <div>
+                    <p class="card-label">CURRENT TARGET</p>
+                    <h3 id="liveTargetDisplay">--</h3>
+                </div>
+                <button type="button" id="targetMinusButton" aria-label="Lower target by 5 watts" disabled>−5 W</button>
+                <button type="button" id="targetPlusButton" aria-label="Raise target by 5 watts" disabled>+5 W</button>
+            </div>
+
         </section>
 
 
 
+        <!-- LIVE RIDE (shown only while a structured workout is running) -->
+        <section class="live-ride view-hidden" id="liveRide" aria-label="Workout in progress">
+            <div class="live-main">
+                <div class="card live-head">
+                    <div class="live-title-row">
+                        <h2 id="liveWorkoutName">Workout</h2>
+                        <span id="liveStatus" class="live-pill">RUNNING</span>
+                        <span class="live-time"><span id="liveElapsed">00:00</span> <small>/ <span id="liveTotal">00:00</span></small></span>
+                    </div>
+                    <div class="live-bar"><i id="liveBar"></i></div>
+                    <p id="liveDescription" class="card-description"></p>
+                </div>
+
+                <div class="live-metrics">
+                    <div class="card live-power">
+                        <p class="card-label">POWER</p>
+                        <div class="live-value"><span id="livePower">---</span><small>W</small></div>
+                        <div class="live-target">
+                            <span>Target</span>
+                            <b id="liveTargetValue">--</b>
+                            <button type="button" id="liveMinus" aria-label="Lower target by 5 watts">−5</button>
+                            <button type="button" id="livePlus" aria-label="Raise target by 5 watts">+5</button>
+                        </div>
+                        <p id="liveTargetNote" class="live-sub"></p>
+                    </div>
+                    <div class="card">
+                        <p class="card-label">CADENCE</p>
+                        <div class="live-value"><span id="liveCadence">---</span><small>RPM</small></div>
+                        <p class="live-sub">Auto-pause at 0 rpm for 10 s</p>
+                    </div>
+                    <div class="card">
+                        <p class="card-label">HEART RATE</p>
+                        <div class="live-value"><span id="liveHeartRate">---</span><small>BPM</small></div>
+                        <p id="liveHrAverage" class="live-sub">Average --</p>
+                    </div>
+                    <div class="card">
+                        <p class="card-label">INTERVAL LEFT</p>
+                        <div class="live-value"><span id="liveIntervalLeft">--:--</span></div>
+                        <p id="liveIntervalName" class="live-sub"></p>
+                    </div>
+                </div>
+
+                <div class="card">
+                    <h3 class="live-heading">Workout progress</h3>
+                    <div class="live-chart">
+                        <div id="liveProfile" class="profile-bars profile-large"></div>
+                        <div id="liveFuture" class="live-future"></div>
+                        <div id="liveNow" class="live-now"><em>NOW</em></div>
+                    </div>
+                    <div id="liveAxis" class="live-axis"></div>
+                </div>
+
+                <div class="card">
+                    <h3 class="live-heading">Averages</h3>
+                    <div class="live-avgs">
+                        <span></span>
+                        <span class="card-label">POWER</span>
+                        <span class="card-label">CADENCE</span>
+                        <span class="card-label">HEART RATE</span>
+                        <span class="live-rowlabel">This interval</span>
+                        <b id="avgIntPower">--</b><b id="avgIntCadence">--</b><b id="avgIntHr">--</b>
+                        <span class="live-rowlabel">Whole workout</span>
+                        <b id="avgAllPower">--</b><b id="avgAllCadence">--</b><b id="avgAllHr">--</b>
+                    </div>
+                    <p class="live-energy">Energy so far: <b id="liveCalories">--</b> <span id="liveKj"></span></p>
+                </div>
+            </div>
+
+            <aside class="live-side">
+                <div class="card">
+                    <button type="button" id="livePauseButton" class="start-button live-wide">Pause</button>
+                    <button type="button" id="liveStopButton" class="stop-button live-wide">Stop and save</button>
+                    <p class="card-description">Stopping saves your ride as a FIT file you can upload to Strava or Garmin Connect.</p>
+                </div>
+                <div class="card">
+                    <h3 class="live-heading">Intervals</h3>
+                    <div id="liveIntervalList" class="live-intervals"></div>
+                </div>
+                <div class="card">
+                    <h3 class="live-heading">Devices</h3>
+                    <div class="live-device"><span>Trainer</span><b id="liveTrainerStatus">--</b></div>
+                    <div class="live-device"><span>Heart rate monitor</span><b id="liveHrStatus">--</b><button type="button" id="liveHrButton">Connect</button></div>
+                </div>
+            </aside>
+        </section>
+        <!-- END LIVE RIDE -->
+
+
+        <!-- WORKOUT LIBRARY -->
+        <section class="card workouts-library view-hidden" data-view="workouts">
+            <div class="section-heading">
+                <div>
+                    <p class="eyebrow">TRAIN</p>
+                    <h2>Workouts</h2>
+                </div>
+            </div>
+            <p class="card-description">
+                Pick a session and press start. Targets scale to your FTP
+                (<span id="libraryFtpLabel">200</span> W). Change it at the top of the page
+                or run a fitness test to find it.
+            </p>
+
+            <div class="library-toolbar">
+                <div id="libraryFilters" class="library-filters" role="group" aria-label="Workout categories"></div>
+                <input type="search" id="librarySearch" placeholder="Search workouts" aria-label="Search workouts">
+            </div>
+
+            <div class="profile-legend" aria-hidden="true">
+                <span class="z1">Recovery</span>
+                <span class="z2">Endurance</span>
+                <span class="z3">Tempo</span>
+                <span class="z4">Threshold</span>
+                <span class="z5">VO2 max</span>
+                <span class="z6">Anaerobic</span>
+            </div>
+
+            <div id="workoutLibraryGrid" class="library-grid"></div>
+        </section>
+        <!-- END WORKOUT LIBRARY -->
+
+
         <!-- CUSTOM WORKOUT BUILDER -->
-        <section class="card workout-builder">
+        <section class="card workout-builder" data-view="builder">
 
             <div class="section-heading">
                 <div>
@@ -167,6 +325,17 @@
                 >
             </div>
 
+            <div class="workout-name">
+                <label for="workoutDescription">PURPOSE (SHOWN ON THE WORKOUT CARD)</label>
+                <textarea id="workoutDescription" rows="3"
+                    placeholder="e.g. Two long blocks just under threshold to build sustained power"></textarea>
+            </div>
+
+            <div class="builder-profile">
+                <div id="builderProfile" class="profile-bars profile-large"></div>
+                <p id="builderProfileNote" class="card-description"></p>
+            </div>
+
             <div class="interval-heading">
                 <h3>Intervals</h3>
                 <span id="intervalCount">0 intervals</span>
@@ -174,9 +343,29 @@
 
             <div id="intervalList"></div>
 
-            <button id="addIntervalButton" class="set-button">
-                + Add interval
-            </button>
+            <div class="add-buttons">
+                <button id="addIntervalButton" class="set-button">
+                    + Add interval
+                </button>
+                <button type="button" id="addRampButton" class="set-button">
+                    + Add ramp
+                </button>
+                <button type="button" id="addFreeEffortButton" class="set-button">
+                    + Add free effort
+                </button>
+            </div>
+
+            <div class="repeat-set">
+                <p class="card-label">REPEAT SET</p>
+                <div class="repeat-set-grid">
+                    <label>REPEATS<input type="number" id="setRepeats" value="3" min="1" max="50"></label>
+                    <label>ON (MIN)<input type="number" id="setOnMinutes" value="8" min="0.1" step="0.1"></label>
+                    <label>ON (W)<input type="number" id="setOnWatts" value="240" min="0" max="2000"></label>
+                    <label>OFF (MIN)<input type="number" id="setOffMinutes" value="4" min="0" step="0.1"></label>
+                    <label>OFF (W)<input type="number" id="setOffWatts" value="120" min="0" max="2000"></label>
+                    <button type="button" id="addSetButton" class="set-button">Add set</button>
+                </div>
+            </div>
 
             <div class="workout-summary">
                 <div>
@@ -186,6 +375,14 @@
                 <div>
                     <p class="card-label">TOTAL INTERVALS</p>
                     <h3 id="workoutTotalIntervals">0</h3>
+                </div>
+                <div>
+                    <p class="card-label">AVERAGE POWER</p>
+                    <h3 id="workoutAvgPower">-- W</h3>
+                </div>
+                <div>
+                    <p class="card-label">EST. TSS</p>
+                    <h3 id="workoutTss">--</h3>
                 </div>
             </div>
 
@@ -206,7 +403,7 @@
         <!-- END CUSTOM WORKOUT BUILDER -->
 
 
-        <div class="notice">
+        <div class="notice" data-view="ride">
             <strong>Website preview</strong>
             <p>
                 This is the initial interface. More stuff will be implemented next.

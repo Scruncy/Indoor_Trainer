@@ -187,6 +187,16 @@ function showError(message) {
 function ensureHeartRateControls() {
     if (heartRateConnectButton && heartRateConnectionStatus) return;
 
+    // The button and its status sit next to "Connect trainer" in index.html.
+    const placedButton = document.getElementById("connectHeartRateButton");
+    const placedStatus = document.getElementById("heartRateConnectionStatus");
+    if (placedButton && placedStatus) {
+        heartRateConnectButton = placedButton;
+        heartRateConnectionStatus = placedStatus;
+        heartRateConnectButton.addEventListener("click", connectHeartRateMonitor);
+        return;
+    }
+
     const host = connectionStatus?.parentElement || connectButton?.parentElement || document.body;
     const panel = document.createElement("div");
     panel.id = "heartRateConnectionControls";
@@ -471,7 +481,7 @@ function updateButtonStates() {
 
     if (manualStopButton) {
         manualStopButton.disabled =
-            !connected || !manualERGActive;
+            !connected || (!manualERGActive && !isManualSession());
     }
 
     if (pauseButton) {
@@ -1086,6 +1096,7 @@ async function createFitActivityBytes(recording) {
             totalElapsedTime: lapElapsedSeconds,
             totalMovingTime: Math.max(0, lap.activeTimerMs / 1000),
             totalTimerTime: Math.max(0, lap.activeTimerMs / 1000),
+            totalCalories: caloriesFromSamples(lap.samples),
             ...(lapAverageCadence === undefined ? {} : { avgCadence: lapAverageCadence }),
             ...(lapAverageHeartRate === undefined ? {} : { avgHeartRate: lapAverageHeartRate }),
             ...(lapMaximumHeartRate === undefined ? {} : { maxHeartRate: lapMaximumHeartRate }),
@@ -1105,6 +1116,7 @@ async function createFitActivityBytes(recording) {
         totalElapsedTime: elapsedSeconds,
         totalMovingTime: timerSeconds,
         totalTimerTime: timerSeconds,
+        totalCalories: caloriesFromSamples(recording.samples),
         ...(averageCadence === undefined ? {} : { avgCadence: averageCadence }),
         ...(averageHeartRate === undefined ? {} : { avgHeartRate: averageHeartRate }),
         ...(maximumHeartRate === undefined ? {} : { maxHeartRate: maximumHeartRate }),
@@ -1158,7 +1170,8 @@ async function finalizeFitRecording() {
         const durationSeconds = Math.round(fitRecording.activeTimerMs / 1000);
         fitExportStatus.textContent =
             "FIT file ready · " + formatTime(durationSeconds) +
-            " · " + fitRecording.samples.length + " recorded data points.";
+            " · " + fitRecording.samples.length + " recorded data points · " +
+            caloriesFromSamples(fitRecording.samples) + " kcal.";
         fitExportPanel.style.display = "block";
         fitExportPanel.scrollIntoView({ behavior: "smooth", block: "nearest" });
         console.log("FIT activity file created.");
@@ -1300,17 +1313,9 @@ async function startManualERG() {
 
         const watts = getTargetWatts();
 
-        await setTrainerPower(watts);
-        await startTrainer();
+        await startManualSession(watts);
 
-        manualERGActive = true;
-
-        sessionElapsedBeforePause = 0;
-        sessionStartedAt = Date.now();
-
-        setWorkoutState("running");
-
-        console.log("Manual ERG started.");
+        console.log("Manual ERG started (recorded session).");
 
     } catch (error) {
         showError(error.message);
@@ -1320,6 +1325,11 @@ async function startManualERG() {
 
 async function stopManualERG() {
     try {
+        if (isManualSession()) {
+            await stopStructuredWorkout();
+            return;
+        }
+
         if (!manualERGActive) return;
 
         await stopTrainer();
@@ -1364,7 +1374,7 @@ function updateSessionTimer() {
 // 11. CUSTOM WORKOUT BUILDER
 // ------------------------------------------------------------
 
-function createIntervalRow(durationMinutes = 5, watts = 150) {
+function createIntervalRow(durationMinutes = 5, watts = 150, extra = {}) {
     const row = document.createElement("div");
 
     row.className = "workout-interval";
@@ -1400,6 +1410,8 @@ function createIntervalRow(durationMinutes = 5, watts = 150) {
         </div>
     `;
 
+    enhanceIntervalRow(row, extra);
+
     intervalList.appendChild(row);
 
     updateWorkoutSummary();
@@ -1429,10 +1441,29 @@ function getBuilderIntervals() {
             watts >= 0 &&
             watts <= 2000
         ) {
-            intervals.push({
+            const interval = {
                 durationSeconds: Math.round(durationMinutes * 60),
                 watts: Math.round(watts)
-            });
+            };
+
+            const typeSelect = row.querySelector(".interval-type");
+            const endInput = row.querySelector(".interval-end-watts");
+            const rowType = typeSelect ? typeSelect.value : "steady";
+            const endWatts = endInput ? Number(endInput.value) : NaN;
+
+            if (rowType === "free") {
+                interval.type = "free";
+                interval.name = "Free effort";
+            } else if (rowType === "ramp") {
+                if (!(Number.isFinite(endWatts) && endInput.value !== "" &&
+                      endWatts >= 0 && endWatts <= 2000)) {
+                    return;
+                }
+                interval.endWatts = Math.round(endWatts);
+                interval.name = "Ramp";
+            }
+
+            intervals.push(interval);
         }
     });
 
@@ -1456,13 +1487,17 @@ function updateWorkoutSummary() {
 
     workoutDurationDisplay.textContent =
         formatShortTime(totalSeconds);
+
+    updateBuilderExtras();
 }
 
 
 function handleIntervalListChange(event) {
     if (
         event.target.classList.contains("interval-duration") ||
-        event.target.classList.contains("interval-watts")
+        event.target.classList.contains("interval-watts") ||
+        event.target.classList.contains("interval-end-watts") ||
+        event.target.classList.contains("interval-type")
     ) {
         updateWorkoutSummary();
     }
@@ -1528,6 +1563,8 @@ function saveWorkout() {
     const workout = {
         id: Date.now().toString(),
         name,
+        description: workoutDescriptionInput
+            ? workoutDescriptionInput.value.trim() : "",
         intervals
     };
 
@@ -1539,6 +1576,7 @@ function saveWorkout() {
     alert("Workout saved successfully.");
 
     workoutNameInput.value = "";
+    if (workoutDescriptionInput) workoutDescriptionInput.value = "";
 }
 
 
@@ -1645,12 +1683,16 @@ function handleSavedWorkoutClick(event) {
 
 function loadWorkoutIntoBuilder(workout) {
     workoutNameInput.value = workout.name;
+    if (workoutDescriptionInput) {
+        workoutDescriptionInput.value = workout.description || "";
+    }
     intervalList.innerHTML = "";
 
     workout.intervals.forEach(interval => {
         createIntervalRow(
             interval.durationSeconds / 60,
-            interval.watts
+            interval.watts,
+            { type: interval.type, endWatts: interval.endWatts }
         );
     });
 
@@ -1757,6 +1799,18 @@ function getStructuredIntervalElapsedSeconds(workout, index) {
         return interval.durationSeconds;
     }
 
+    // A workout that was stopped: show how far each interval got.
+    if (activeStructuredWorkout !== workout &&
+        Number.isFinite(workout.stoppedAtSeconds)) {
+        const before = workout.intervals
+            .slice(0, index)
+            .reduce((sum, item) => sum + item.durationSeconds, 0);
+        return Math.min(
+            interval.durationSeconds,
+            Math.max(0, workout.stoppedAtSeconds - before)
+        );
+    }
+
     // Intervals before the current one have been completed.
     if (activeStructuredWorkout === workout && index < structuredIntervalIndex) {
         return interval.durationSeconds;
@@ -1855,6 +1909,11 @@ async function handleStructuredTargetPowerChange(input, interval, index, workout
         return;
     }
 
+    if (interval.type === "free") {
+        input.value = interval.watts;
+        return;
+    }
+
     const previousWatts = interval.watts;
     interval.watts = newWatts;
 
@@ -1876,7 +1935,9 @@ async function handleStructuredTargetPowerChange(input, interval, index, workout
         input.disabled = true;
 
         try {
-            await setTrainerPower(newWatts);
+            await setTrainerPower(
+                getIntervalWattsAt(interval, getCurrentIntervalElapsedMs())
+            );
             console.log("Current interval target updated to", newWatts, "W.");
         } catch (error) {
             interval.watts = previousWatts;
@@ -1917,6 +1978,8 @@ function renderStructuredWorkout() {
         elapsed = getStructuredWorkoutElapsedSeconds();
     } else if (workout.completed) {
         elapsed = totalDuration;
+    } else if (Number.isFinite(workout.stoppedAtSeconds)) {
+        elapsed = Math.min(totalDuration, workout.stoppedAtSeconds);
     }
 
     const progress = totalDuration > 0
@@ -1974,6 +2037,10 @@ function renderStructuredWorkout() {
             const title = document.createElement("h4");
             card.appendChild(title);
 
+            const typeBadge = document.createElement("span");
+            typeBadge.className = "structured-type-badge view-hidden";
+            card.appendChild(typeBadge);
+
             const targetLabel = document.createElement("label");
             targetLabel.className = "structured-target-label";
             targetLabel.textContent = "TARGET POWER (W)";
@@ -1996,6 +2063,30 @@ function renderStructuredWorkout() {
             });
             targetLabel.appendChild(targetInput);
             card.appendChild(targetLabel);
+
+            const endLabel = document.createElement("label");
+            endLabel.className = "structured-target-label structured-end-label view-hidden";
+            endLabel.textContent = "END POWER (W)";
+
+            const endInput = document.createElement("input");
+            endInput.type = "number";
+            endInput.className = "structured-target-watts structured-end-watts";
+            endInput.min = "0";
+            endInput.max = "2000";
+            endInput.step = "1";
+            endInput.value = Number.isFinite(interval.endWatts)
+                ? interval.endWatts : interval.watts;
+            endInput.setAttribute("aria-label", "End power for interval " + (index + 1));
+            endInput.addEventListener("change", () => {
+                handleStructuredEndPowerChange(endInput, interval, index, workout);
+            });
+            endLabel.appendChild(endInput);
+            card.appendChild(endLabel);
+
+            const freeNote = document.createElement("p");
+            freeNote.className = "structured-free-note card-description view-hidden";
+            freeNote.textContent = "Free effort: no target power, you set the pace.";
+            card.appendChild(freeNote);
 
             const durationLabel = document.createElement("label");
             durationLabel.className = "structured-duration-label";
@@ -2247,7 +2338,7 @@ function renderStructuredWorkout() {
             !workout.completed &&
             index === structuredIntervalIndex;
         footer.style.display = selectedProgressCard ? "grid" : "none";
-        footer.style.gridTemplateColumns = "2fr 1fr 1fr";
+        footer.style.gridTemplateColumns = workout.manual ? "1fr 1fr" : "2fr 1fr 1fr";
         footer.style.gridColumn = "1 / -1";
         footer.style.width = "100%";
         footer.style.maxWidth = "100%";
@@ -2270,15 +2361,18 @@ function renderStructuredWorkout() {
         progressText.textContent = progress + "%";
         progressFill.style.width = progress + "%";
 
-        card.querySelector("h4").textContent =
-            "Interval " + (index + 1) +
-            " · " + formatShortTime(interval.durationSeconds);
+        card.querySelector("h4").textContent = workout.manual
+            ? "Manual ERG"
+            : "Interval " + (index + 1) +
+              (interval.name ? " · " + interval.name : "") +
+              " · " + formatShortTime(interval.durationSeconds);
 
         const targetInput = card.querySelector(".structured-target-watts");
         // Do not overwrite the value while the user is actively typing.
         if (document.activeElement !== targetInput) {
             targetInput.value = interval.watts;
         }
+        updateIntervalCardKind(card, interval);
 
         const durationInput = card.querySelector(".structured-duration-minutes");
         if (document.activeElement !== durationInput) {
@@ -2289,10 +2383,14 @@ function renderStructuredWorkout() {
         const intervalTimeValue = card.querySelector(
             ".structured-interval-time strong"
         );
-        intervalTimeValue.textContent =
-            formatShortTime(intervalElapsed) +
-            " / " +
-            formatShortTime(interval.durationSeconds);
+        intervalTimeValue.textContent = workout.manual
+            ? formatTime(intervalElapsed)
+            : formatShortTime(intervalElapsed) +
+              " / " +
+              formatShortTime(interval.durationSeconds);
+        intervalTimeValue.previousElementSibling.textContent = workout.manual
+            ? "TIME ELAPSED"
+            : "TIME ELAPSED / TOTAL";
 
         const values = card.querySelectorAll(".interval-statistics strong");
         values[0].textContent = stats
@@ -2331,7 +2429,8 @@ async function startStructuredWorkout(workout) {
 
         const copiedIntervals = workout.intervals.map(interval => ({
             durationSeconds: Number(interval.durationSeconds),
-            watts: Number(interval.watts)
+            watts: Number(interval.watts),
+            ...copyIntervalExtras(interval)
         }));
 
         if (copiedIntervals.some(interval =>
@@ -2361,7 +2460,10 @@ async function startStructuredWorkout(workout) {
                 heartRateSum: 0,
                 heartRateSamples: 0
             })),
-            completed: false
+            completed: false,
+            test: workout.test || null,
+            manual: Boolean(workout.manual),
+            description: workout.description || ""
         };
 
         displayedStructuredWorkout = activeStructuredWorkout;
@@ -2381,8 +2483,7 @@ async function startStructuredWorkout(workout) {
 
         renderStructuredWorkout();
 
-        await setTrainerPower(firstInterval.watts);
-        await startTrainer();
+        await startTrainerForInterval(firstInterval, 0);
 
         structuredWorkoutRunning = true;
         structuredIntervalStartedAt = Date.now();
@@ -2501,8 +2602,10 @@ async function resumeStructuredWorkout() {
             return;
         }
 
-        await setTrainerPower(interval.watts);
-        await startTrainer();
+        await startTrainerForInterval(
+            interval,
+            interval.durationSeconds * 1000 - structuredIntervalRemainingMs
+        );
 
         structuredIntervalStartedAt = Date.now();
         sessionStartedAt = Date.now();
@@ -2549,7 +2652,7 @@ async function advanceStructuredInterval() {
         structuredIntervalRemainingMs =
             nextInterval.durationSeconds * 1000;
 
-        await setTrainerPower(nextInterval.watts);
+        await applyIntervalTarget(nextInterval, 0);
 
         structuredIntervalStartedAt = Date.now();
         startFitLap(structuredIntervalIndex);
@@ -2606,6 +2709,7 @@ async function finishStructuredWorkout() {
 
     // Finish the FIT activity before stopping the trainer.
     await finalizeFitRecording();
+    showTestResultIfNeeded(completedWorkout, false);
 
     try {
         await stopTrainer();
@@ -2639,6 +2743,10 @@ async function stopStructuredWorkout() {
         return;
     }
 
+    const stoppedWorkout = activeStructuredWorkout;
+    // Remember how far the workout got, so the home page can show it.
+    stoppedWorkout.stoppedAtSeconds = getStructuredWorkoutElapsedSeconds();
+
     // Freeze the workout clock and save the completed portion as a FIT activity.
     recordFitSample(true);
     if (sessionStartedAt !== null) {
@@ -2648,6 +2756,7 @@ async function stopStructuredWorkout() {
     structuredWorkoutRunning = false;
     structuredIntervalStartedAt = null;
     await finalizeFitRecording();
+    showTestResultIfNeeded(stoppedWorkout, true);
 
     try {
         await stopTrainer();
@@ -2657,7 +2766,7 @@ async function stopStructuredWorkout() {
     }
 
     activeStructuredWorkout = null;
-    sessionElapsedBeforePause = 0;
+    displayedStructuredWorkout = stoppedWorkout;
 
     setWorkoutState("ready");
 
@@ -2674,11 +2783,18 @@ async function stopStructuredWorkout() {
 
 async function updateWorkoutTimer() {
     updateSessionTimer();
+    syncTargetAdjustControls();
+    renderLiveRide();
+    syncManualSession();
+    renderHomeProfile();
+    updateCaloriesDisplays();
+    watchWorkoutEnd();
 
     if (!activeStructuredWorkout || !structuredWorkoutRunning) {
         return;
     }
     recordFitSample();
+    updateLiveTargetAndRamp();
 
     const elapsedSinceIntervalStart =
         Date.now() - structuredIntervalStartedAt;
@@ -2746,6 +2862,1822 @@ savedWorkoutList.addEventListener(
 );
 
 
+// ============================================================
+// 16A. NEW: FTP, POWER ZONES, WORKOUT LIBRARY, RAMPS, FREE EFFORT
+//      AND FTP / VO2 MAX TESTS
+// Everything in this block is additive. It uses the existing
+// trainer, recording and workout player functions as they are.
+// ============================================================
+
+const FTP_STORAGE_KEY = "scruncyFtp";
+const VO2_POWER_STORAGE_KEY = "scruncyVo2Power";
+
+let currentFtp = 200;
+let libraryFilter = "All";
+let librarySearchText = "";
+let testResultOverlay = null;
+let testResultKeyHandler = null;
+let currentView = "ride";
+
+// Ramp intervals: the trainer target is refreshed every few seconds.
+let rampTrackedIndex = -1;
+let rampLastSentAt = 0;
+let rampLastWatts = null;
+
+const viewElements = document.querySelectorAll("[data-view]");
+const navTabs = document.querySelectorAll("[data-nav]");
+const ftpInput = document.getElementById("ftpInput");
+
+const workoutDescriptionInput = document.getElementById("workoutDescription");
+const builderProfile = document.getElementById("builderProfile");
+const builderProfileNote = document.getElementById("builderProfileNote");
+const workoutAvgPowerDisplay = document.getElementById("workoutAvgPower");
+const workoutTssDisplay = document.getElementById("workoutTss");
+const addRampButton = document.getElementById("addRampButton");
+const addFreeEffortButton = document.getElementById("addFreeEffortButton");
+const addSetButton = document.getElementById("addSetButton");
+
+const libraryFilterBar = document.getElementById("libraryFilters");
+const librarySearchInput = document.getElementById("librarySearch");
+const workoutLibraryGrid = document.getElementById("workoutLibraryGrid");
+const libraryFtpLabel = document.getElementById("libraryFtpLabel");
+
+const targetMinusButton = document.getElementById("targetMinusButton");
+const targetPlusButton = document.getElementById("targetPlusButton");
+const liveTargetDisplay = document.getElementById("liveTargetDisplay");
+
+const LIBRARY_CATEGORIES = [
+    "All", "Recovery", "Endurance", "Tempo",
+    "Threshold", "VO2 max", "Tests", "My workouts"
+];
+
+const POWER_ZONES = [
+    { id: 1, name: "Recovery",  cls: "z1", from: 0,    to: 0.55 },
+    { id: 2, name: "Endurance", cls: "z2", from: 0.56, to: 0.75 },
+    { id: 3, name: "Tempo",     cls: "z3", from: 0.76, to: 0.90 },
+    { id: 4, name: "Threshold", cls: "z4", from: 0.91, to: 1.05 },
+    { id: 5, name: "VO2 max",   cls: "z5", from: 1.06, to: 1.20 },
+    { id: 6, name: "Anaerobic", cls: "z6", from: 1.21, to: 1.50 }
+];
+
+
+// ------------------------------------------------------------
+// FTP
+// ------------------------------------------------------------
+
+function loadFtp() {
+    try {
+        const stored = Number(localStorage.getItem(FTP_STORAGE_KEY));
+        if (Number.isFinite(stored) && stored >= 50 && stored <= 600) {
+            currentFtp = Math.round(stored);
+        }
+    } catch (error) {
+        console.warn("Could not read FTP:", error);
+    }
+    if (ftpInput) ftpInput.value = currentFtp;
+    if (libraryFtpLabel) libraryFtpLabel.textContent = currentFtp;
+}
+
+function getFtp() {
+    return currentFtp;
+}
+
+function setFtp(watts) {
+    const value = Math.round(Number(watts));
+    if (!Number.isFinite(value) || value < 50 || value > 600) {
+        if (ftpInput) ftpInput.value = currentFtp;
+        showError("FTP must be between 50 and 600 watts.");
+        return false;
+    }
+
+    currentFtp = value;
+    try {
+        localStorage.setItem(FTP_STORAGE_KEY, String(value));
+    } catch (error) {
+        console.warn("Could not save FTP:", error);
+    }
+
+    if (ftpInput) ftpInput.value = value;
+    if (libraryFtpLabel) libraryFtpLabel.textContent = value;
+
+    renderWorkoutLibrary();
+    updateBuilderExtras();
+    return true;
+}
+
+function getPowerZoneRanges(ftp) {
+    return POWER_ZONES.map(zone => ({
+        ...zone,
+        lowWatts: Math.round(ftp * zone.from),
+        highWatts: Math.round(ftp * zone.to)
+    }));
+}
+
+function zoneClassForFraction(fraction) {
+    if (fraction <= 0.55) return "z1";
+    if (fraction <= 0.75) return "z2";
+    if (fraction <= 0.90) return "z3";
+    if (fraction <= 1.05) return "z4";
+    if (fraction <= 1.20) return "z5";
+    return "z6";
+}
+
+
+// ------------------------------------------------------------
+// INTERVAL HELPERS (steady, ramp and free-effort intervals)
+// An interval is { durationSeconds, watts } and may also have
+// endWatts (ramp), type: "free" (no target), name and role.
+// ------------------------------------------------------------
+
+function isRampInterval(interval) {
+    return interval.type !== "free" &&
+        Number.isFinite(interval.endWatts) &&
+        interval.endWatts !== interval.watts;
+}
+
+function getIntervalWattsAt(interval, elapsedMs) {
+    if (!isRampInterval(interval)) return interval.watts;
+
+    const fraction = Math.min(1, Math.max(0,
+        elapsedMs / (interval.durationSeconds * 1000)
+    ));
+    return Math.round(
+        interval.watts + (interval.endWatts - interval.watts) * fraction
+    );
+}
+
+function getIntervalAverageWatts(interval) {
+    return isRampInterval(interval)
+        ? (interval.watts + interval.endWatts) / 2
+        : interval.watts;
+}
+
+function copyIntervalExtras(interval) {
+    const extras = {};
+    if (interval.name) extras.name = String(interval.name);
+    if (interval.type === "free") extras.type = "free";
+    if (interval.role) extras.role = String(interval.role);
+    if (Number.isFinite(Number(interval.endWatts)) &&
+        interval.endWatts !== null && interval.endWatts !== "") {
+        extras.endWatts = Number(interval.endWatts);
+    }
+    return extras;
+}
+
+function estimateWorkoutStats(intervals, ftp = getFtp()) {
+    const totalSeconds = intervals.reduce(
+        (sum, interval) => sum + interval.durationSeconds, 0
+    );
+    if (totalSeconds === 0) {
+        return { totalSeconds: 0, avgWatts: 0, tss: 0 };
+    }
+
+    const avgWatts = intervals.reduce(
+        (sum, interval) =>
+            sum + getIntervalAverageWatts(interval) * interval.durationSeconds,
+        0
+    ) / totalSeconds;
+
+    // Simple estimate from average power (no normalised power).
+    const tss = (totalSeconds / 3600) * Math.pow(avgWatts / ftp, 2) * 100;
+
+    return {
+        totalSeconds,
+        avgWatts: Math.round(avgWatts),
+        tss: Math.round(tss)
+    };
+}
+
+// Draws the bar profile of a workout into a container element.
+function renderWorkoutProfile(container, intervals, ftp = getFtp()) {
+    if (!container) return;
+    container.innerHTML = "";
+
+    const scaleMax = ftp * 1.5;
+
+    intervals.forEach(interval => {
+        const high = Math.max(
+            interval.watts,
+            isRampInterval(interval) ? interval.endWatts : interval.watts
+        );
+        const low = Math.min(
+            interval.watts,
+            isRampInterval(interval) ? interval.endWatts : interval.watts
+        );
+        const average = getIntervalAverageWatts(interval);
+
+        const bar = document.createElement("i");
+        bar.className = zoneClassForFraction(average / ftp);
+        bar.style.flex = String(interval.durationSeconds);
+        bar.style.height =
+            Math.max(8, Math.min(100, (high / scaleMax) * 100)) + "%";
+
+        if (isRampInterval(interval) && high > 0) {
+            const cut = (1 - low / high) * 100;
+            bar.style.clipPath = interval.endWatts > interval.watts
+                ? `polygon(0 ${cut}%, 100% 0, 100% 100%, 0 100%)`
+                : `polygon(0 0, 100% ${cut}%, 100% 100%, 0 100%)`;
+        }
+
+        if (interval.type === "free") bar.classList.add("free");
+
+        bar.title =
+            (interval.name ? interval.name + ": " : "") +
+            formatShortTime(interval.durationSeconds) + " · " +
+            (interval.type === "free"
+                ? "free effort"
+                : isRampInterval(interval)
+                    ? interval.watts + "–" + interval.endWatts + " W"
+                    : interval.watts + " W");
+
+        container.appendChild(bar);
+    });
+}
+
+
+// ------------------------------------------------------------
+// WORKOUT LIBRARY (targets are % of FTP and scale with your FTP)
+// m = minutes, p = % FTP, pe = % FTP at the end of a ramp,
+// free = no target power, role = what a test measures.
+// ------------------------------------------------------------
+
+function repeatSet(times, on, off) {
+    const out = [];
+    for (let i = 0; i < times; i++) {
+        out.push({ ...on });
+        if (i < times - 1) out.push({ ...off });
+    }
+    return out;
+}
+
+const WORKOUT_LIBRARY = [
+    {
+        id: "over-unders", name: "Over-Unders 3×12", category: "Threshold",
+        featured: true,
+        description: "Alternate just under and just over threshold to teach your legs to clear fatigue while riding hard.",
+        intervals: [
+            { m: 12, p: 50, pe: 65, name: "Warm-up" },
+            ...[1, 2, 3].flatMap(n => [
+                { m: 6, p: 90, name: "Under" },
+                { m: 6, p: 105, name: "Over" },
+                ...(n < 3 ? [{ m: 4, p: 50, name: "Recovery" }] : [])
+            ]),
+            { m: 10, p: 50, name: "Cool-down" }
+        ]
+    },
+    {
+        id: "easy-spin", name: "Easy Spin", category: "Recovery",
+        description: "Flushes fatigue after hard days. Keep it truly easy so your next session is better.",
+        intervals: [
+            { m: 5, p: 45, name: "Warm-up" },
+            { m: 20, p: 50, name: "Easy spin" },
+            { m: 5, p: 45, name: "Cool-down" }
+        ]
+    },
+    {
+        id: "endurance-base", name: "Endurance Base", category: "Endurance",
+        description: "Builds your aerobic engine and fat burning with steady, comfortable riding.",
+        intervals: [
+            { m: 8, p: 55, name: "Warm-up" },
+            { m: 44, p: 65, name: "Endurance" },
+            { m: 8, p: 55, name: "Cool-down" }
+        ]
+    },
+    {
+        id: "tempo-blocks", name: "Tempo Blocks 3×10", category: "Tempo",
+        description: "Raises the power you can hold for long rides and races, without heavy fatigue.",
+        intervals: [
+            { m: 10, p: 60, name: "Warm-up" },
+            ...repeatSet(3, { m: 10, p: 83, name: "Tempo" }, { m: 4, p: 55, name: "Recovery" }),
+            { m: 12, p: 50, name: "Cool-down" }
+        ]
+    },
+    {
+        id: "sweet-spot", name: "Sweet Spot 2×20", category: "Threshold",
+        description: "Big fitness gain for the time spent: long blocks just under threshold.",
+        intervals: [
+            { m: 15, p: 50, pe: 65, name: "Warm-up" },
+            { m: 20, p: 90, name: "Sweet spot" },
+            { m: 5, p: 50, name: "Recovery" },
+            { m: 20, p: 90, name: "Sweet spot" },
+            { m: 15, p: 50, name: "Cool-down" }
+        ]
+    },
+    {
+        id: "threshold-4x8", name: "Threshold 4×8", category: "Threshold",
+        description: "Raises the power you can hold for about an hour, which is your FTP.",
+        intervals: [
+            { m: 12, p: 60, name: "Warm-up" },
+            ...repeatSet(4, { m: 8, p: 100, name: "Threshold" }, { m: 4, p: 50, name: "Recovery" }),
+            { m: 8, p: 50, name: "Cool-down" }
+        ]
+    },
+    {
+        id: "vo2-4x4", name: "VO2 Max 4×4", category: "VO2 max",
+        description: "Pushes your maximum aerobic capacity with short, hard intervals.",
+        intervals: [
+            { m: 12, p: 60, name: "Warm-up" },
+            ...repeatSet(4, { m: 4, p: 115, name: "VO2 max" }, { m: 4, p: 50, name: "Recovery" }),
+            { m: 10, p: 45, name: "Cool-down" }
+        ]
+    },
+    {
+        id: "test-ftp20", name: "FTP Test 20 min", category: "Tests", test: "ftp20",
+        description: "Finds your FTP. Ride 20 minutes as hard as you can pace evenly. FTP is about 95% of your average power.",
+        intervals: [
+            { m: 20, p: 60, name: "Warm-up" },
+            { m: 5, p: 120, free: true, role: "opener", name: "5-minute effort" },
+            { m: 10, p: 50, name: "Recovery" },
+            { m: 20, p: 100, free: true, role: "main", name: "20-minute effort" },
+            { m: 10, p: 45, name: "Cool-down" }
+        ]
+    },
+    {
+        id: "test-ramp", name: "Ramp Test", category: "Tests", test: "ramp",
+        description: "The quick FTP test. Power rises steadily until you can't continue, then press Stop. FTP is about 75% of your best minute.",
+        intervals: [
+            { m: 5, p: 45, name: "Warm-up" },
+            { m: 18, p: 50, pe: 152, role: "ramp", name: "Ramp" },
+            { m: 5, p: 40, name: "Cool-down" }
+        ]
+    },
+    {
+        id: "test-ftp8", name: "8-Minute Test", category: "Tests", test: "ftp8",
+        description: "Two all-out 8-minute efforts. FTP is about 90% of your better average. Easier to pace than 20 minutes.",
+        intervals: [
+            { m: 15, p: 60, name: "Warm-up" },
+            { m: 8, p: 105, free: true, role: "main", name: "8-minute effort 1" },
+            { m: 10, p: 50, name: "Recovery" },
+            { m: 8, p: 105, free: true, role: "main", name: "8-minute effort 2" },
+            { m: 10, p: 45, name: "Cool-down" }
+        ]
+    },
+    {
+        id: "test-vo2", name: "VO2 Max Test", category: "Tests", test: "vo2",
+        description: "One 5-minute maximal effort to estimate your top aerobic power and set targets for VO2 max sessions.",
+        intervals: [
+            { m: 15, p: 60, name: "Warm-up" },
+            { m: 5, p: 120, free: true, role: "main", name: "5-minute effort" },
+            { m: 10, p: 45, name: "Cool-down" }
+        ]
+    }
+];
+
+const TEST_RESULT_LABELS = {
+    ftp20: "FTP", ramp: "FTP", ftp8: "FTP", vo2: "5-min power"
+};
+
+function buildLibraryWorkout(definition, ftp = getFtp()) {
+    return {
+        id: definition.id,
+        name: definition.name,
+        description: definition.description,
+        category: definition.category,
+        test: definition.test || null,
+        intervals: definition.intervals.map(step => {
+            const interval = {
+                durationSeconds: Math.round(step.m * 60),
+                watts: Math.round(ftp * step.p / 100),
+                name: step.name
+            };
+            if (Number.isFinite(step.pe)) {
+                interval.endWatts = Math.round(ftp * step.pe / 100);
+            }
+            if (step.free) interval.type = "free";
+            if (step.role) interval.role = step.role;
+            return interval;
+        })
+    };
+}
+
+function getLibraryEntries() {
+    const ftp = getFtp();
+    const entries = WORKOUT_LIBRARY.map(definition => ({
+        source: "library",
+        id: definition.id,
+        category: definition.category,
+        featured: Boolean(definition.featured),
+        workout: buildLibraryWorkout(definition, ftp)
+    }));
+
+    savedWorkouts.forEach(workout => {
+        entries.push({
+            source: "saved",
+            id: workout.id,
+            category: "My workouts",
+            featured: false,
+            workout
+        });
+    });
+
+    return entries;
+}
+
+function createLibraryCard(entry) {
+    const workout = entry.workout;
+    const isTest = Boolean(workout.test);
+    const stats = estimateWorkoutStats(workout.intervals);
+    const minutes = Math.round(stats.totalSeconds / 60);
+
+    const card = document.createElement("article");
+    card.className = "library-card" + (entry.featured ? " featured" : "");
+
+    const head = document.createElement("div");
+    head.className = "library-card-head";
+    const title = document.createElement("h3");
+    title.textContent = workout.name;
+    const tag = document.createElement("span");
+    tag.className = "library-tag tag-" +
+        (entry.source === "saved" ? "custom" : entry.category.toLowerCase().replace(/[^a-z0-9]+/g, "-"));
+    tag.textContent = entry.source === "saved" ? "Custom" : (isTest ? "Test" : entry.category);
+    head.append(title, tag);
+
+    const profile = document.createElement("div");
+    profile.className = "profile-bars";
+    renderWorkoutProfile(profile, workout.intervals);
+
+    const description = document.createElement("p");
+    description.className = "library-description";
+    description.textContent = workout.description ||
+        "Custom workout. Add a purpose in the builder to see it here.";
+
+    const meta = document.createElement("div");
+    meta.className = "library-meta";
+    const addMeta = (value, label) => {
+        const span = document.createElement("span");
+        const strong = document.createElement("b");
+        strong.textContent = value;
+        span.append(strong, " " + label);
+        meta.appendChild(span);
+    };
+    addMeta(minutes, "min");
+    if (isTest) {
+        addMeta(TEST_RESULT_LABELS[workout.test], "result");
+        const efforts = workout.intervals.filter(i => i.role).length;
+        addMeta(efforts, efforts === 1 ? "max effort" : "max efforts");
+    } else {
+        addMeta(stats.avgWatts, "W avg");
+        addMeta(stats.tss, "est. TSS");
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "library-actions";
+    const start = document.createElement("button");
+    start.type = "button";
+    start.className = "start-button";
+    start.textContent = isTest ? "Start test" : "Start workout";
+    start.dataset.libAction = "start";
+    start.dataset.libSource = entry.source;
+    start.dataset.libId = entry.id;
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "set-button";
+    edit.textContent = "Edit in builder";
+    edit.dataset.libAction = "edit";
+    edit.dataset.libSource = entry.source;
+    edit.dataset.libId = entry.id;
+    actions.append(start, edit);
+
+    card.append(head, profile, description, meta, actions);
+    return card;
+}
+
+function renderLibraryFilters() {
+    if (!libraryFilterBar) return;
+    libraryFilterBar.innerHTML = "";
+
+    LIBRARY_CATEGORIES.forEach(category => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "library-chip" + (category === libraryFilter ? " active" : "");
+        chip.textContent = category;
+        chip.dataset.category = category;
+        chip.setAttribute("aria-pressed", category === libraryFilter ? "true" : "false");
+        libraryFilterBar.appendChild(chip);
+    });
+}
+
+function renderWorkoutLibrary() {
+    if (!workoutLibraryGrid) return;
+
+    renderLibraryFilters();
+    workoutLibraryGrid.innerHTML = "";
+
+    const search = librarySearchText.trim().toLowerCase();
+    const entries = getLibraryEntries().filter(entry => {
+        const categoryMatch =
+            libraryFilter === "All" || entry.category === libraryFilter;
+        const searchMatch = !search ||
+            entry.workout.name.toLowerCase().includes(search) ||
+            (entry.workout.description || "").toLowerCase().includes(search);
+        return categoryMatch && searchMatch;
+    });
+
+    if (entries.length === 0) {
+        const empty = document.createElement("p");
+        empty.className = "card-description";
+        empty.textContent = libraryFilter === "My workouts"
+            ? "No saved workouts yet. Create one in the Builder."
+            : "No workouts match. Try another category or search.";
+        workoutLibraryGrid.appendChild(empty);
+        return;
+    }
+
+    const showFeatured = libraryFilter === "All" && !search;
+    entries.forEach(entry => {
+        if (!showFeatured) entry = { ...entry, featured: false };
+        workoutLibraryGrid.appendChild(createLibraryCard(entry));
+    });
+}
+
+function findLibraryEntry(source, id) {
+    return getLibraryEntries().find(
+        entry => entry.source === source && entry.id === id
+    );
+}
+
+function handleLibraryClick(event) {
+    const chip = event.target.closest("[data-category]");
+    if (chip) {
+        libraryFilter = chip.dataset.category;
+        renderWorkoutLibrary();
+        return;
+    }
+
+    const button = event.target.closest("[data-lib-action]");
+    if (!button) return;
+
+    const entry = findLibraryEntry(button.dataset.libSource, button.dataset.libId);
+    if (!entry) return;
+
+    if (button.dataset.libAction === "start") {
+        showView("ride");
+        startStructuredWorkout(entry.workout);
+    }
+
+    if (button.dataset.libAction === "edit") {
+        showView("builder");
+        loadWorkoutIntoBuilder(entry.workout);
+    }
+}
+
+
+// ------------------------------------------------------------
+// VIEWS (Ride / Workouts / Builder)
+// ------------------------------------------------------------
+
+function showView(view) {
+    currentView = view;
+    viewElements.forEach(element => {
+        element.classList.toggle("view-hidden", element.dataset.view !== view);
+    });
+
+    navTabs.forEach(tab => {
+        const active = tab.dataset.nav === view;
+        tab.classList.toggle("active", active);
+        if (active) {
+            tab.setAttribute("aria-current", "page");
+        } else {
+            tab.removeAttribute("aria-current");
+        }
+    });
+
+    if (view === "workouts") renderWorkoutLibrary();
+    if (view === "builder") updateBuilderExtras();
+    renderLiveRide();
+    window.scrollTo({ top: 0 });
+}
+
+
+// ------------------------------------------------------------
+// BUILDER ADDITIONS: ramp, free effort, repeat sets, profile
+// ------------------------------------------------------------
+
+function setLabelText(label, text) {
+    for (const node of label.childNodes) {
+        if (node.nodeType === Node.TEXT_NODE && node.textContent.trim()) {
+            if (node.textContent.trim() !== text) {
+                node.textContent = "\n                " + text + "\n                ";
+            }
+            return;
+        }
+    }
+}
+
+function syncIntervalRowType(row) {
+    const type = row.querySelector(".interval-type").value;
+    const wattsInput = row.querySelector(".interval-watts");
+    const endLabel = row.querySelector(".interval-end-label");
+    const endInput = row.querySelector(".interval-end-watts");
+    const wattsLabel = wattsInput.closest("label");
+
+    endLabel.classList.toggle("view-hidden", type !== "ramp");
+    wattsInput.disabled = type === "free";
+
+    if (type === "ramp") {
+        setLabelText(wattsLabel, "START POWER (W)");
+        if (!endInput.value) {
+            endInput.value = Math.min(2000, (Number(wattsInput.value) || 0) + 30);
+        }
+    } else if (type === "free") {
+        setLabelText(wattsLabel, "REFERENCE POWER (W)");
+    } else {
+        setLabelText(wattsLabel, "TARGET POWER (W)");
+    }
+}
+
+function enhanceIntervalRow(row, extra = {}) {
+    const type = extra.type === "free"
+        ? "free"
+        : (Number.isFinite(Number(extra.endWatts)) &&
+           extra.endWatts !== null && extra.endWatts !== undefined &&
+           extra.endWatts !== ""
+            ? "ramp" : "steady");
+
+    const block = document.createElement("div");
+    block.className = "interval-extra";
+    block.innerHTML = `
+        <label>
+            TYPE
+            <select class="interval-type">
+                <option value="steady">Steady power</option>
+                <option value="ramp">Ramp (rising or falling)</option>
+                <option value="free">Free effort (no target)</option>
+            </select>
+        </label>
+        <label class="interval-end-label view-hidden">
+            END POWER (W)
+            <input type="number" class="interval-end-watts"
+                   min="0" max="2000" step="1">
+        </label>
+    `;
+    row.appendChild(block);
+
+    row.querySelector(".interval-type").value = type;
+    if (type === "ramp") {
+        row.querySelector(".interval-end-watts").value = Math.round(extra.endWatts);
+    }
+    syncIntervalRowType(row);
+}
+
+function addRepeatSetFromInputs() {
+    const read = id => Number(document.getElementById(id).value);
+    const repeats = Math.round(read("setRepeats"));
+    const onMin = read("setOnMinutes");
+    const onWatts = Math.round(read("setOnWatts"));
+    const offMin = read("setOffMinutes");
+    const offWatts = Math.round(read("setOffWatts"));
+
+    if (![repeats, onMin, onWatts, offMin, offWatts].every(Number.isFinite) ||
+        repeats < 1 || repeats > 50 || onMin <= 0 || offMin < 0 ||
+        onMin > 240 || offMin > 240 ||
+        onWatts < 0 || onWatts > 2000 || offWatts < 0 || offWatts > 2000) {
+        showError("Please enter valid values for the repeat set.");
+        return;
+    }
+
+    for (let i = 0; i < repeats; i++) {
+        createIntervalRow(onMin, onWatts);
+        if (i < repeats - 1 && offMin > 0) createIntervalRow(offMin, offWatts);
+    }
+}
+
+function updateBuilderExtras() {
+    if (!builderProfile) return;
+
+    const intervals = getBuilderIntervals();
+    const stats = estimateWorkoutStats(intervals);
+
+    renderWorkoutProfile(builderProfile, intervals);
+
+    if (workoutAvgPowerDisplay) {
+        workoutAvgPowerDisplay.textContent =
+            intervals.length ? stats.avgWatts + " W" : "-- W";
+    }
+    if (workoutTssDisplay) {
+        workoutTssDisplay.textContent = intervals.length ? String(stats.tss) : "--";
+    }
+    if (builderProfileNote) {
+        builderProfileNote.textContent =
+            "Bars are coloured by intensity. The dashed line is your FTP (" +
+            getFtp() + " W). Estimated TSS uses average power.";
+    }
+}
+
+
+// ------------------------------------------------------------
+// WORKOUT PLAYER ADDITIONS: ramps, free effort, +/- target
+// ------------------------------------------------------------
+
+async function startTrainerForInterval(interval, elapsedMs = 0) {
+    if (interval.type === "free") {
+        await startTrainer();
+        await switchToFreeRide();
+        return;
+    }
+    await setTrainerPower(getIntervalWattsAt(interval, elapsedMs));
+    await startTrainer();
+}
+
+async function applyIntervalTarget(interval, elapsedMs = 0) {
+    if (interval.type === "free") {
+        await switchToFreeRide();
+        return;
+    }
+    await setTrainerPower(getIntervalWattsAt(interval, elapsedMs));
+}
+
+function getCurrentIntervalElapsedMs() {
+    if (!activeStructuredWorkout) return 0;
+    const interval = activeStructuredWorkout.intervals[structuredIntervalIndex];
+    if (!interval) return 0;
+
+    let remaining = structuredIntervalRemainingMs;
+    if (structuredWorkoutRunning && structuredIntervalStartedAt !== null) {
+        remaining -= Date.now() - structuredIntervalStartedAt;
+    }
+    return Math.max(0, interval.durationSeconds * 1000 - remaining);
+}
+
+function syncTargetAdjustControls() {
+    const interval = activeStructuredWorkout
+        ? activeStructuredWorkout.intervals[structuredIntervalIndex]
+        : null;
+    const adjustable = Boolean(interval) && interval.type !== "free";
+
+    if (targetMinusButton) targetMinusButton.disabled = !adjustable;
+    if (targetPlusButton) targetPlusButton.disabled = !adjustable;
+
+    if (liveTargetDisplay) {
+        if (!interval) {
+            liveTargetDisplay.textContent = "--";
+        } else if (interval.type === "free") {
+            liveTargetDisplay.textContent = "Free effort";
+        } else {
+            liveTargetDisplay.textContent =
+                getIntervalWattsAt(interval, getCurrentIntervalElapsedMs()) + " W";
+        }
+    }
+}
+
+// Called every timer tick while a workout runs.
+function updateLiveTargetAndRamp() {
+    if (!activeStructuredWorkout || !structuredWorkoutRunning ||
+        advancingInterval) {
+        return;
+    }
+
+    const interval = activeStructuredWorkout.intervals[structuredIntervalIndex];
+    if (!interval) return;
+
+    if (rampTrackedIndex !== structuredIntervalIndex) {
+        rampTrackedIndex = structuredIntervalIndex;
+        rampLastWatts = null;
+        rampLastSentAt = 0;
+    }
+
+    if (!isRampInterval(interval)) return;
+
+    const now = Date.now();
+    if (now - rampLastSentAt < 3000 || pendingControlResolve) return;
+
+    const target = getIntervalWattsAt(interval, getCurrentIntervalElapsedMs());
+    if (rampLastWatts !== null && Math.abs(target - rampLastWatts) < 1) return;
+
+    rampLastSentAt = now;
+    rampLastWatts = target;
+    setTrainerPower(target).catch(error => {
+        console.warn("Ramp target update failed:", error);
+    });
+}
+
+async function adjustCurrentTarget(delta) {
+    if (!activeStructuredWorkout) return;
+
+    const interval = activeStructuredWorkout.intervals[structuredIntervalIndex];
+    if (!interval || interval.type === "free") return;
+
+    const clamp = value => Math.max(0, Math.min(2000, Math.round(value)));
+    interval.watts = clamp(interval.watts + delta);
+    if (isRampInterval(interval)) {
+        interval.endWatts = clamp(interval.endWatts + delta);
+    }
+
+    rampLastWatts = null;
+    renderStructuredWorkout();
+    syncTargetAdjustControls();
+
+    if (!structuredWorkoutRunning) return;
+
+    try {
+        await setTrainerPower(
+            getIntervalWattsAt(interval, getCurrentIntervalElapsedMs())
+        );
+    } catch (error) {
+        showError("Could not update trainer power: " + error.message);
+    }
+}
+
+
+// ------------------------------------------------------------
+// FTP / VO2 MAX TEST RESULTS
+// ------------------------------------------------------------
+
+function averageOf(values) {
+    const finite = values.filter(Number.isFinite);
+    return finite.length
+        ? finite.reduce((sum, value) => sum + value, 0) / finite.length
+        : null;
+}
+
+function bestRollingAverage(values, windowSize) {
+    if (values.length < windowSize) return null;
+    let sum = 0;
+    let best = 0;
+    for (let i = 0; i < values.length; i++) {
+        sum += values[i];
+        if (i >= windowSize) sum -= values[i - windowSize];
+        if (i >= windowSize - 1) best = Math.max(best, sum / windowSize);
+    }
+    return best;
+}
+
+function summariseTestLaps(workout, recording, role) {
+    return (recording.laps || [])
+        .filter(lap => {
+            const interval = workout.intervals[lap.intervalIndex];
+            return interval && interval.role === role;
+        })
+        .map(lap => {
+            const interval = workout.intervals[lap.intervalIndex];
+            const powers = lap.samples.map(sample => sample.power);
+            return {
+                interval,
+                powers: powers.map(power => Number.isFinite(power) ? power : 0),
+                count: powers.filter(Number.isFinite).length,
+                planned: interval.durationSeconds,
+                avg: averageOf(powers),
+                heartRate: averageOf(lap.samples.map(sample => sample.heartRate)),
+                cadence: averageOf(lap.samples.map(sample => sample.cadence))
+            };
+        });
+}
+
+function describePacing(powers) {
+    const span = Math.min(300, Math.floor(powers.length / 3));
+    if (span < 30) return null;
+    const first = averageOf(powers.slice(0, span));
+    const last = averageOf(powers.slice(-span));
+    if (!first) return null;
+
+    const change = (last - first) / first;
+    const percent = Math.round(Math.abs(change) * 100);
+    const minutes = Math.round(span / 60);
+
+    if (Math.abs(change) <= 0.05) {
+        return "Even: last " + minutes + " min within " + percent +
+            "% of the first " + minutes;
+    }
+    return change < 0
+        ? "You faded: last " + minutes + " min were " + percent + "% lower"
+        : "Strong finish: last " + minutes + " min were " + percent + "% higher";
+}
+
+function describeDataQuality(summary) {
+    const missing = summary.planned - summary.count;
+    return missing <= Math.ceil(summary.planned * 0.02)
+        ? "Complete: no gaps in the effort"
+        : missing + " s of data missing in the effort";
+}
+
+function analyseTest(workout, recording, stopped) {
+    const ftp = getFtp();
+    const result = {
+        type: workout.test,
+        title: workout.name,
+        ok: false,
+        message: "",
+        ftp,
+        newFtp: null,
+        vo2Power: null,
+        headlineLabel: "",
+        headline: "",
+        formula: "",
+        tiles: [],
+        quality: []
+    };
+    const watts = value => Math.round(value) + " W";
+    const bpm = value => value ? Math.round(value) + " bpm" : "--";
+    const rpm = value => value ? Math.round(value) + " rpm" : "--";
+
+    if (workout.test === "ftp20") {
+        const main = summariseTestLaps(workout, recording, "main")[0];
+        if (!main || main.count < main.planned * 0.9) {
+            result.message = "The 20-minute effort wasn't completed, so there is no result. Retest when you can ride the full 20 minutes.";
+            return result;
+        }
+        const opener = summariseTestLaps(workout, recording, "opener")[0];
+        result.ok = true;
+        result.newFtp = Math.round(main.avg * 0.95);
+        result.headlineLabel = "NEW FTP (ESTIMATE)";
+        result.formula = "Your 20-minute average power was " + watts(main.avg) +
+            ". FTP is estimated as 95% of that: " + Math.round(main.avg) +
+            " × 0.95 = " + result.newFtp + " W.";
+        result.tiles = [
+            ["20-min average", watts(main.avg)],
+            ["5-min effort", opener && opener.avg ? watts(opener.avg) : "--"],
+            ["Average HR", bpm(main.heartRate)],
+            ["Average cadence", rpm(main.cadence)]
+        ];
+        result.quality = [
+            ["Pacing", describePacing(main.powers) || "Not enough data"],
+            ["Data", describeDataQuality(main)],
+            ["Next test", "In 6–8 weeks"]
+        ];
+    } else if (workout.test === "ftp8") {
+        const efforts = summariseTestLaps(workout, recording, "main")
+            .filter(effort => effort.count >= effort.planned * 0.9);
+        if (efforts.length === 0) {
+            result.message = "No 8-minute effort was completed, so there is no result.";
+            return result;
+        }
+        const best = Math.max(...efforts.map(effort => effort.avg));
+        result.ok = true;
+        result.newFtp = Math.round(best * 0.90);
+        result.headlineLabel = "NEW FTP (ESTIMATE)";
+        result.formula = "Your better 8-minute average was " + watts(best) +
+            ". FTP is estimated as 90% of that: " + Math.round(best) +
+            " × 0.90 = " + result.newFtp + " W.";
+        result.tiles = [
+            ["Effort 1", efforts[0] ? watts(efforts[0].avg) : "--"],
+            ["Effort 2", efforts[1] ? watts(efforts[1].avg) : "--"],
+            ["Average HR", bpm(averageOf(efforts.map(effort => effort.heartRate)))],
+            ["Average cadence", rpm(averageOf(efforts.map(effort => effort.cadence)))]
+        ];
+        result.quality = [
+            ["Consistency", efforts.length === 2
+                ? "Efforts within " + Math.round(Math.abs(efforts[0].avg - efforts[1].avg) / best * 100) + "% of each other"
+                : "Only one effort completed"],
+            ["Data", describeDataQuality(efforts[0])],
+            ["Next test", "In 6–8 weeks"]
+        ];
+    } else if (workout.test === "ramp") {
+        const powers = summariseTestLaps(workout, recording, "ramp")
+            .flatMap(part => part.powers);
+        const bestMinute = bestRollingAverage(powers, 60);
+        if (bestMinute === null) {
+            result.message = "The ramp ran for less than a minute, so there is no result.";
+            return result;
+        }
+        result.ok = true;
+        result.newFtp = Math.round(bestMinute * 0.75);
+        result.headlineLabel = "NEW FTP (ESTIMATE)";
+        result.formula = "Your best minute was " + watts(bestMinute) +
+            ". FTP is estimated as 75% of that: " + Math.round(bestMinute) +
+            " × 0.75 = " + result.newFtp + " W.";
+        result.tiles = [
+            ["Best minute", watts(bestMinute)],
+            ["Ramp length", Math.round(powers.length / 60) + " min"],
+            ["Average power", watts(averageOf(powers))],
+            ["Stopped early", stopped ? "Yes" : "No"]
+        ];
+        result.quality = [
+            ["Effort", stopped
+                ? "You stopped when you couldn't continue"
+                : "You completed the whole ramp: your FTP may be higher than estimated"],
+            ["Next test", "In 6–8 weeks"]
+        ];
+    } else if (workout.test === "vo2") {
+        const main = summariseTestLaps(workout, recording, "main")[0];
+        if (!main || main.count < main.planned * 0.9) {
+            result.message = "The 5-minute effort wasn't completed, so there is no result.";
+            return result;
+        }
+        result.ok = true;
+        result.vo2Power = Math.round(main.avg);
+        result.headlineLabel = "5-MINUTE POWER";
+        result.formula = "Your 5-minute average power was " + watts(main.avg) +
+            ", which is " + Math.round(main.avg / ftp * 100) +
+            "% of your FTP (" + ftp + " W). Use it as a reference for VO2 max intervals.";
+        result.tiles = [
+            ["5-min power", watts(main.avg)],
+            ["% of FTP", Math.round(main.avg / ftp * 100) + "%"],
+            ["Average HR", bpm(main.heartRate)],
+            ["Average cadence", rpm(main.cadence)]
+        ];
+        result.quality = [
+            ["Pacing", describePacing(main.powers) || "Not enough data"],
+            ["Data", describeDataQuality(main)]
+        ];
+    }
+
+    return result;
+}
+
+function showTestResultIfNeeded(workout, stopped) {
+    if (!workout || !workout.test || !fitRecording) return;
+
+    try {
+        showTestResultPanel(analyseTest(workout, fitRecording, stopped));
+    } catch (error) {
+        console.error("Could not analyse the test:", error);
+    }
+}
+
+function closeTestResultPanel() {
+    if (testResultKeyHandler) {
+        document.removeEventListener("keydown", testResultKeyHandler);
+        testResultKeyHandler = null;
+    }
+    if (testResultOverlay) {
+        testResultOverlay.remove();
+        testResultOverlay = null;
+    }
+}
+
+function makeElement(tag, className, text) {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text !== undefined) element.textContent = text;
+    return element;
+}
+
+function showTestResultPanel(result) {
+    closeTestResultPanel();
+
+    const overlay = makeElement("div", "test-overlay");
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-label", result.title + " result");
+
+    const panel = makeElement("div", "test-panel");
+    panel.appendChild(makeElement("p", "eyebrow", "TEST COMPLETE"));
+    panel.appendChild(makeElement("h2", "", result.title));
+
+    const actions = makeElement("div", "test-actions");
+    const status = makeElement("p", "test-status", "");
+    const closeButton = makeElement("button", "set-button", "Close");
+    closeButton.type = "button";
+    closeButton.addEventListener("click", closeTestResultPanel);
+
+    if (!result.ok) {
+        panel.appendChild(makeElement("p", "test-message", result.message));
+        actions.appendChild(closeButton);
+        panel.appendChild(actions);
+    } else {
+        const hero = makeElement("div", "test-hero");
+        const big = makeElement("div", "test-big");
+        big.appendChild(makeElement("span", "test-big-label", result.headlineLabel));
+        const value = result.newFtp !== null ? result.newFtp : result.vo2Power;
+        big.appendChild(makeElement("div", "test-big-value", value + " W"));
+        if (result.newFtp !== null) {
+            const delta = result.newFtp - result.ftp;
+            const percent = (delta / result.ftp * 100).toFixed(1);
+            big.appendChild(makeElement(
+                "div", "test-delta",
+                (delta >= 0 ? "+" : "−") + Math.abs(delta) + " W (" +
+                (delta >= 0 ? "+" : "−") + Math.abs(percent) + "%) vs current " +
+                result.ftp + " W"
+            ));
+        }
+        hero.appendChild(big);
+        hero.appendChild(makeElement("p", "test-formula", result.formula));
+        panel.appendChild(hero);
+
+        if (result.newFtp !== null) {
+            const update = makeElement("button", "start-button",
+                "Update FTP to " + result.newFtp + " W");
+            update.type = "button";
+            update.addEventListener("click", () => {
+                if (setFtp(result.newFtp)) {
+                    status.textContent = "FTP updated to " + result.newFtp +
+                        " W. Library workouts now use the new targets.";
+                    update.disabled = true;
+                    keep.disabled = true;
+                }
+            });
+            const keep = makeElement("button", "set-button", "Keep " + result.ftp + " W");
+            keep.type = "button";
+            keep.addEventListener("click", closeTestResultPanel);
+            actions.append(update, keep);
+        } else {
+            const save = makeElement("button", "start-button", "Save 5-minute power");
+            save.type = "button";
+            save.addEventListener("click", () => {
+                try {
+                    localStorage.setItem(VO2_POWER_STORAGE_KEY, String(result.vo2Power));
+                } catch (error) {
+                    console.warn("Could not save power:", error);
+                }
+                status.textContent = "Saved " + result.vo2Power + " W.";
+                save.disabled = true;
+            });
+            actions.append(save, closeButton);
+        }
+        panel.append(actions, status);
+
+        const tiles = makeElement("div", "test-tiles");
+        result.tiles.forEach(([label, text]) => {
+            const tile = makeElement("div", "test-tile");
+            tile.append(makeElement("small", "", label.toUpperCase()), makeElement("strong", "", text));
+            tiles.appendChild(tile);
+        });
+        panel.appendChild(tiles);
+
+        const columns = makeElement("div", "test-columns");
+
+        const zoneBox = makeElement("div", "test-box");
+        zoneBox.appendChild(makeElement(
+            "h3", "", result.newFtp !== null ? "Your new power zones" : "Your power zones"
+        ));
+        getPowerZoneRanges(result.newFtp !== null ? result.newFtp : result.ftp)
+            .forEach((zone, index) => {
+                const row = makeElement("div", "zone-row");
+                const name = makeElement("span", "zone-name");
+                name.append(makeElement("i", "zone-dot " + zone.cls), zone.id + " " + zone.name);
+                const range = makeElement("b", "",
+                    index === 0 ? "≤" + zone.highWatts + " W"
+                                : zone.lowWatts + "–" + zone.highWatts + " W");
+                row.append(name, range);
+                zoneBox.appendChild(row);
+            });
+        columns.appendChild(zoneBox);
+
+        const qualityBox = makeElement("div", "test-box");
+        qualityBox.appendChild(makeElement("h3", "", "Quality check"));
+        result.quality.forEach(([label, text]) => {
+            const row = makeElement("div", "quality-row");
+            row.append(makeElement("span", "", label), makeElement("b", "", text));
+            qualityBox.appendChild(row);
+        });
+        qualityBox.appendChild(makeElement(
+            "p", "card-description",
+            "These are common estimates. If you were tired or paced badly, retest after 3 to 4 easy days."
+        ));
+        columns.appendChild(qualityBox);
+
+        panel.appendChild(columns);
+    }
+
+    overlay.appendChild(panel);
+    document.body.appendChild(overlay);
+    testResultOverlay = overlay;
+
+    testResultKeyHandler = event => {
+        if (event.key === "Escape") closeTestResultPanel();
+    };
+    document.addEventListener("keydown", testResultKeyHandler);
+
+    const firstButton = panel.querySelector("button");
+    if (firstButton) firstButton.focus();
+}
+
+
+// ------------------------------------------------------------
+// LIVE RIDE SCREEN (shown only while a structured workout runs)
+// Reads the existing workout state; it does not change it.
+// ------------------------------------------------------------
+
+const liveRidePanel = document.getElementById("liveRide");
+const liveCache = {};
+let liveRenderedWorkout = null;
+let liveProfileSignature = "";
+let liveIntervalRows = [];
+let liveEdit = null;
+let liveLastScrolledIndex = -1;
+
+function L(id) {
+    return liveCache[id] || (liveCache[id] = document.getElementById(id));
+}
+
+function setText(element, text) {
+    if (element && element.textContent !== text) element.textContent = text;
+}
+
+function formatClock(totalSeconds) {
+    const seconds = Math.max(0, Math.floor(totalSeconds));
+    const hours = Math.floor(seconds / 3600);
+    const minutes = String(Math.floor((seconds % 3600) / 60)).padStart(2, "0");
+    const rest = String(seconds % 60).padStart(2, "0");
+    return hours > 0 ? hours + ":" + minutes + ":" + rest : minutes + ":" + rest;
+}
+
+function describeIntervalTarget(interval) {
+    const time = formatShortTime(interval.durationSeconds);
+    if (interval.type === "free") return time + " · free effort";
+    if (isRampInterval(interval)) {
+        return time + " · " + interval.watts + "–" + interval.endWatts + " W";
+    }
+    return time + " · " + interval.watts + " W";
+}
+
+function buildLiveIntervalList(workout) {
+    const list = L("liveIntervalList");
+    list.innerHTML = "";
+    liveEdit = null;
+
+    liveIntervalRows = workout.intervals.map((interval, index) => {
+        const row = makeElement("div", "live-int");
+        const number = makeElement("span", "n", String(index + 1));
+        const name = makeElement("span", "name", interval.name || "Interval " + (index + 1));
+        const state = makeElement("b", "state", "");
+
+        const chips = makeElement("div", "chips");
+        const makeChip = (kind, label) => {
+            const chip = makeElement("button", "live-chip", "");
+            chip.type = "button";
+            chip.dataset.liveEdit = kind;
+            chip.dataset.index = String(index);
+            chip.setAttribute("aria-label", label + " of interval " + (index + 1) + ". Click to change.");
+            return chip;
+        };
+        const timeChip = makeChip("time", "Duration");
+        const wattsChip = makeChip("watts", "Target power");
+        const arrow = makeElement("span", "live-arrow view-hidden", "→");
+        const endChip = makeChip("end", "End power");
+        endChip.classList.add("view-hidden");
+        chips.append(timeChip, wattsChip, arrow, endChip);
+
+        row.append(number, name, state, chips);
+        list.appendChild(row);
+        return { row, timeChip, wattsChip, arrow, endChip, state };
+    });
+}
+
+function scrollLiveListToCurrent(index) {
+    const list = L("liveIntervalList");
+    const entry = liveIntervalRows[index];
+    if (!list || !entry) return;
+
+    const top = Math.max(
+        0,
+        entry.row.offsetTop - (list.clientHeight - entry.row.offsetHeight) / 2
+    );
+    if (typeof list.scrollTo === "function") {
+        list.scrollTo({ top, behavior: "smooth" });
+    } else {
+        list.scrollTop = top;
+    }
+}
+
+function parseDurationInput(text) {
+    const value = String(text).trim().replace(",", ".");
+    if (value === "") return NaN;
+    if (value.includes(":")) {
+        const [minutesText, secondsText] = value.split(":");
+        const minutes = Number(minutesText);
+        const seconds = Number(secondsText);
+        if (!Number.isFinite(minutes) || !Number.isFinite(seconds) ||
+            minutes < 0 || seconds < 0 || seconds >= 60) {
+            return NaN;
+        }
+        return minutes + seconds / 60;
+    }
+    return Number(value);
+}
+
+function beginLiveEdit(index, kind, chip) {
+    const workout = activeStructuredWorkout;
+    const interval = workout && workout.intervals[index];
+    if (!interval || index < structuredIntervalIndex) return;
+    if (kind !== "time" && interval.type === "free") return;
+
+    if (liveEdit) commitLiveEdit();
+
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "live-chip-input";
+    input.inputMode = kind === "time" ? "decimal" : "numeric";
+    input.setAttribute("aria-label",
+        (kind === "time" ? "New duration (minutes, or mm:ss)" : "New power in watts") +
+        " for interval " + (index + 1));
+    input.value = kind === "time"
+        ? formatShortTime(interval.durationSeconds)
+        : String(kind === "end" ? interval.endWatts : interval.watts);
+
+    input.addEventListener("keydown", event => {
+        if (event.key === "Enter") {
+            event.preventDefault();
+            commitLiveEdit();
+        } else if (event.key === "Escape") {
+            event.preventDefault();
+            cancelLiveEdit();
+        }
+    });
+    input.addEventListener("blur", () => commitLiveEdit());
+
+    liveEdit = { index, kind, chip, input };
+    chip.replaceWith(input);
+    input.focus();
+    input.select();
+}
+
+function cancelLiveEdit() {
+    if (!liveEdit) return;
+    const { chip, input } = liveEdit;
+    liveEdit = null;
+    input.replaceWith(chip);
+}
+
+async function commitLiveEdit() {
+    if (!liveEdit) return;
+
+    const { index, kind, chip, input } = liveEdit;
+    liveEdit = null;                       // so the blur after Enter does nothing
+    const text = input.value.trim();
+    input.replaceWith(chip);
+    if (text === "") return;               // empty box: keep the old value
+
+    const workout = activeStructuredWorkout;
+    const interval = workout && workout.intervals[index];
+    if (!interval || index < structuredIntervalIndex) return;
+
+    const helper = document.createElement("input");
+
+    if (kind === "time") {
+        helper.value = String(parseDurationInput(text));
+        await handleStructuredDurationChange(helper, interval, index, workout);
+    } else if (kind === "watts" && !isRampInterval(interval)) {
+        helper.value = text.replace(/\s*w$/i, "");
+        await handleStructuredTargetPowerChange(helper, interval, index, workout);
+    } else {
+        // Start or end power of a ramp
+        const value = Number(text.replace(/\s*w$/i, ""));
+        if (!Number.isInteger(value) || value < 0 || value > 2000) {
+            showError("Target power must be a whole number between 0 and 2000 watts.");
+        } else {
+            if (kind === "end") {
+                interval.endWatts = value;
+            } else {
+                interval.watts = value;
+            }
+            rampLastWatts = null;
+            if (index === structuredIntervalIndex && structuredWorkoutRunning) {
+                setTrainerPower(
+                    getIntervalWattsAt(interval, getCurrentIntervalElapsedMs())
+                ).catch(error => console.warn("Ramp update failed:", error));
+            }
+        }
+    }
+
+    renderStructuredWorkout();
+    renderLiveRide();
+}
+
+function handleLiveListClick(event) {
+    const chip = event.target.closest("[data-live-edit]");
+    if (!chip || chip.disabled) return;
+    beginLiveEdit(Number(chip.dataset.index), chip.dataset.liveEdit, chip);
+}
+
+function buildLiveAxis(totalSeconds) {
+    const axis = L("liveAxis");
+    axis.innerHTML = "";
+    for (let step = 0; step <= 4; step++) {
+        const minutes = Math.round(totalSeconds * step / 4 / 60);
+        axis.appendChild(makeElement("span", "", step === 4 ? minutes + " min" : String(minutes)));
+    }
+}
+
+function formatLiveAverage(value, unit) {
+    return typeof value === "number" && value > 0 ? value + " " + unit : "--";
+}
+
+function renderLiveRide() {
+    if (!liveRidePanel) return;
+
+    const workout = activeStructuredWorkout;
+    const live = Boolean(workout) && !workout.manual && currentView === "ride";
+
+    liveRidePanel.classList.toggle("view-hidden", !live);
+    document.body.classList.toggle("workout-live", live);
+    syncTargetAdjustControls();
+
+    if (!live) {
+        liveRenderedWorkout = null;
+        return;
+    }
+
+    const intervals = workout.intervals;
+    const index = Math.min(structuredIntervalIndex, intervals.length - 1);
+    const interval = intervals[index];
+    const totalSeconds = intervals.reduce((sum, item) => sum + item.durationSeconds, 0);
+
+    if (liveRenderedWorkout !== workout) {
+        liveRenderedWorkout = workout;
+        liveProfileSignature = "";
+        liveLastScrolledIndex = -1;
+        buildLiveIntervalList(workout);
+        setText(L("liveWorkoutName"), workout.name);
+        setText(L("liveDescription"), workout.description || "");
+    }
+
+    const signature = intervals
+        .map(item => [item.durationSeconds, item.watts, item.endWatts, item.type].join(":"))
+        .join("|");
+    if (signature !== liveProfileSignature) {
+        liveProfileSignature = signature;
+        renderWorkoutProfile(L("liveProfile"), intervals);
+        buildLiveAxis(totalSeconds);
+    }
+
+    // Position in the workout
+    const elapsed = getStructuredWorkoutElapsedSeconds();
+    const percent = totalSeconds > 0
+        ? Math.min(100, Math.max(0, elapsed / totalSeconds * 100)) : 0;
+    L("liveBar").style.width = percent.toFixed(1) + "%";
+    L("liveNow").style.left = percent.toFixed(1) + "%";
+    L("liveFuture").style.left = percent.toFixed(1) + "%";
+    setText(L("liveElapsed"), formatClock(elapsed));
+    setText(L("liveTotal"), formatClock(totalSeconds));
+
+    // Status
+    const pill = L("liveStatus");
+    const status = structuredWorkoutRunning
+        ? "RUNNING" : (autoPausedByCadence ? "AUTO-PAUSED" : "PAUSED");
+    setText(pill, status);
+    pill.classList.toggle("paused", !structuredWorkoutRunning);
+    setText(L("livePauseButton"), structuredWorkoutRunning ? "Pause" : "Resume");
+
+    // Live numbers
+    setText(L("livePower"), Number.isFinite(latestPowerWatts) ? String(Math.round(latestPowerWatts)) : "---");
+    setText(L("liveCadence"), Number.isFinite(latestCadenceRpm) ? String(Math.round(latestCadenceRpm)) : "---");
+    setText(L("liveHeartRate"), Number.isFinite(latestHeartRateBpm) ? String(Math.round(latestHeartRateBpm)) : "---");
+
+    const free = interval.type === "free";
+    setText(L("liveTargetValue"), free
+        ? "Free effort"
+        : getIntervalWattsAt(interval, getCurrentIntervalElapsedMs()) + " W");
+    setText(L("liveTargetNote"), free ? "No target: you set the pace." : "");
+    L("liveMinus").disabled = free;
+    L("livePlus").disabled = free;
+
+    const remainingMs = structuredIntervalRemainingMs -
+        (structuredWorkoutRunning && structuredIntervalStartedAt !== null
+            ? Date.now() - structuredIntervalStartedAt : 0);
+    setText(L("liveIntervalLeft"), formatClock(Math.ceil(Math.max(0, remainingMs) / 1000)));
+    setText(L("liveIntervalName"),
+        (interval.name || "Interval") + " · " + (index + 1) + " of " + intervals.length);
+
+    // Averages
+    const stats = workout.intervalStats[index];
+    const overall = getWorkoutOverallAverages(workout);
+    const intervalHr = stats && stats.heartRateSamples
+        ? getIntervalAverage(stats.heartRateSum, stats.heartRateSamples) : "--";
+    setText(L("avgIntPower"), formatLiveAverage(stats ? getIntervalAverage(stats.powerSum, stats.powerSamples) : "--", "W"));
+    setText(L("avgIntCadence"), formatLiveAverage(stats ? getIntervalAverage(stats.cadenceSum, stats.cadenceSamples) : "--", "rpm"));
+    setText(L("avgIntHr"), formatLiveAverage(intervalHr, "bpm"));
+    setText(L("avgAllPower"), formatLiveAverage(overall.power, "W"));
+    setText(L("avgAllCadence"), formatLiveAverage(overall.cadence, "rpm"));
+    setText(L("avgAllHr"), formatLiveAverage(overall.heartRate, "bpm"));
+    setText(L("liveHrAverage"), "Average " + formatLiveAverage(overall.heartRate, "bpm"));
+
+    const energy = getSessionEnergy();
+    setText(L("liveCalories"), energy ? energy.kcal + " kcal" : "--");
+    setText(L("liveKj"), energy ? "(" + Math.round(energy.kj) + " kJ of work)" : "");
+
+    // Interval list
+    liveIntervalRows.forEach((entry, i) => {
+        const item = intervals[i];
+        const editable = i >= index;
+        const free = item.type === "free";
+        const ramp = isRampInterval(item);
+
+        entry.row.classList.toggle("current", i === index);
+        entry.row.classList.toggle("done", i < index);
+
+        setText(entry.timeChip, formatShortTime(item.durationSeconds));
+        entry.timeChip.disabled = !editable;
+        setText(entry.wattsChip, free ? "Free effort" : item.watts + " W");
+        entry.wattsChip.disabled = !editable || free;
+        entry.arrow.classList.toggle("view-hidden", !ramp);
+        entry.endChip.classList.toggle("view-hidden", !ramp);
+        if (ramp) {
+            setText(entry.endChip, item.endWatts + " W");
+            entry.endChip.disabled = !editable;
+        }
+        setText(entry.state, i < index ? "DONE" : i === index ? "NOW" : i === index + 1 ? "NEXT" : "");
+    });
+
+    // Bring the interval that is running into view inside the list.
+    if (index !== liveLastScrolledIndex && !liveEdit) {
+        liveLastScrolledIndex = index;
+        scrollLiveListToCurrent(index);
+    }
+
+    // Devices
+    const trainerConnected = Boolean(trainerServer && trainerServer.connected);
+    const hrConnected = Boolean(heartRateDevice && heartRateDevice.gatt && heartRateDevice.gatt.connected);
+    setText(L("liveTrainerStatus"), trainerConnected ? "Connected" : "Not connected");
+    setText(L("liveHrStatus"), hrConnected ? "Connected" : "Not connected");
+    setText(L("liveHrButton"), hrConnected ? "Disconnect" : "Connect");
+}
+
+function initLiveRideControls() {
+    if (!liveRidePanel) return;
+
+    L("liveMinus").addEventListener("click", () => adjustCurrentTarget(-5));
+    L("livePlus").addEventListener("click", () => adjustCurrentTarget(5));
+
+    L("livePauseButton").addEventListener("click", () => {
+        if (!activeStructuredWorkout) return;
+        if (structuredWorkoutRunning) {
+            pauseStructuredWorkout();
+        } else {
+            resumeStructuredWorkout();
+        }
+    });
+
+    L("liveStopButton").addEventListener("click", () => {
+        if (activeStructuredWorkout && confirm("Stop and save this workout?")) {
+            stopStructuredWorkout();
+        }
+    });
+
+    L("liveHrButton").addEventListener("click", () => connectHeartRateMonitor());
+    L("liveIntervalList").addEventListener("click", handleLiveListClick);
+}
+
+
+// ------------------------------------------------------------
+// MANUAL SESSION (target power + START on the home page),
+// CALORIES, AND SCROLLING TO THE FIT DOWNLOAD
+// A manual session is a recorded workout with one open-ended
+// interval: it gets auto-pause, the same averages and a FIT file.
+// ------------------------------------------------------------
+
+const MANUAL_SESSION_SECONDS = 24 * 3600;   // open-ended: never reached
+const CALORIE_EFFICIENCY = 0.24;            // typical cycling efficiency
+const sessionCaloriesDisplay = document.getElementById("sessionCalories");
+const controlsCard = document.querySelector(".controls-card");
+
+let energyCache = { recording: null, length: -1, lastTime: 0, kj: 0 };
+let workoutWasActive = false;
+
+function isManualSession() {
+    return Boolean(activeStructuredWorkout && activeStructuredWorkout.manual);
+}
+
+async function startManualSession(watts) {
+    await startStructuredWorkout({
+        name: "Manual ERG",
+        manual: true,
+        description: "",
+        intervals: [{
+            durationSeconds: MANUAL_SESSION_SECONDS,
+            watts,
+            name: "Manual ERG"
+        }]
+    });
+}
+
+function applyManualTargetFromDashboard() {
+    if (!isManualSession()) return;
+
+    const watts = Math.round(Number(targetWattsInput.value));
+    if (!Number.isFinite(watts) || watts < 0 || watts > 2000) return;
+
+    const interval = activeStructuredWorkout.intervals[0];
+    if (interval.watts === watts) return;
+
+    interval.watts = watts;
+    if (structuredWorkoutRunning) {
+        setTrainerPower(watts).catch(error => {
+            showError("Could not update trainer power: " + error.message);
+        });
+    }
+    renderStructuredWorkout();
+}
+
+// Keeps the big target field in step with the interval card and the
+// +/- buttons while a manual session runs.
+function syncManualSession() {
+    if (controlsCard) {
+        const shown = activeStructuredWorkout || displayedStructuredWorkout;
+        controlsCard.classList.toggle("manual-session", Boolean(shown && shown.manual));
+    }
+
+    if (isManualSession() && document.activeElement !== targetWattsInput) {
+        const watts = activeStructuredWorkout.intervals[0].watts;
+        if (Number(targetWattsInput.value) !== watts) {
+            targetWattsInput.value = watts;
+        }
+    }
+}
+
+// Energy: every recorded sample is one second of power in watts,
+// so the sum of the samples is work in joules.
+function workKilojoules(samples) {
+    let joules = 0;
+    samples.forEach(sample => {
+        if (Number.isFinite(sample.power)) joules += sample.power;
+    });
+    return joules / 1000;
+}
+
+function caloriesFromKilojoules(kilojoules) {
+    return Math.round(kilojoules / (4.184 * CALORIE_EFFICIENCY));
+}
+
+function caloriesFromSamples(samples) {
+    return Math.min(65535, caloriesFromKilojoules(workKilojoules(samples)));
+}
+
+function getSessionEnergy() {
+    const recording = fitRecording;
+    if (!recording) return null;
+
+    const samples = recording.samples;
+    const lastTime = samples.length
+        ? samples[samples.length - 1].timestamp.getTime() : 0;
+
+    if (energyCache.recording !== recording ||
+        energyCache.length !== samples.length ||
+        energyCache.lastTime !== lastTime) {
+        energyCache = {
+            recording,
+            length: samples.length,
+            lastTime,
+            kj: workKilojoules(samples)
+        };
+    }
+
+    return { kj: energyCache.kj, kcal: caloriesFromKilojoules(energyCache.kj) };
+}
+
+function updateCaloriesDisplays() {
+    const energy = getSessionEnergy();
+    setText(sessionCaloriesDisplay, energy ? energy.kcal + " kcal" : "--");
+}
+
+// When a workout ends (finished, stopped or saved from the live
+// screen) go back to the home page and show the FIT download.
+function scrollToFitExport() {
+    if (currentView !== "ride") showView("ride");
+
+    setTimeout(() => {
+        if (fitExportPanel && fitExportPanel.style.display !== "none") {
+            fitExportPanel.scrollIntoView({ behavior: "smooth", block: "center" });
+        }
+    }, 300);
+}
+
+function watchWorkoutEnd() {
+    const active = Boolean(activeStructuredWorkout);
+    if (workoutWasActive && !active) scrollToFitExport();
+    workoutWasActive = active;
+}
+
+
+// ------------------------------------------------------------
+// HOME PAGE INTERVAL CARDS: show ramps and free efforts, and a
+// profile chart of the workout
+// ------------------------------------------------------------
+
+let homeProfileSignature = "";
+
+function updateIntervalCardKind(card, interval) {
+    const ramp = isRampInterval(interval);
+    const free = interval.type === "free";
+
+    const badge = card.querySelector(".structured-type-badge");
+    const targetLabel = card.querySelector(".structured-target-label");
+    const endLabel = card.querySelector(".structured-end-label");
+    const endInput = card.querySelector(".structured-end-watts");
+    const note = card.querySelector(".structured-free-note");
+
+    if (badge) {
+        badge.classList.toggle("view-hidden", !ramp && !free);
+        badge.classList.toggle("free", free);
+        setText(badge, free ? "FREE EFFORT" : "RAMP");
+    }
+
+    targetLabel.classList.toggle("view-hidden", free);
+    setLabelText(targetLabel, ramp ? "START POWER (W)" : "TARGET POWER (W)");
+
+    endLabel.classList.toggle("view-hidden", !ramp);
+    if (ramp && document.activeElement !== endInput) {
+        endInput.value = interval.endWatts;
+    }
+
+    note.classList.toggle("view-hidden", !free);
+}
+
+async function handleStructuredEndPowerChange(input, interval, index, workout) {
+    const value = Number(input.value);
+
+    if (input.value.trim() === "" || !Number.isFinite(value) ||
+        !Number.isInteger(value) || value < 0 || value > 2000) {
+        input.value = Number.isFinite(interval.endWatts)
+            ? interval.endWatts : interval.watts;
+        showError("Target power must be a whole number between 0 and 2000 watts.");
+        return;
+    }
+
+    interval.endWatts = value;
+    rampLastWatts = null;
+
+    if (activeStructuredWorkout === workout && structuredWorkoutRunning &&
+        index === structuredIntervalIndex) {
+        try {
+            await setTrainerPower(
+                getIntervalWattsAt(interval, getCurrentIntervalElapsedMs())
+            );
+        } catch (error) {
+            showError("Could not update trainer power: " + error.message);
+        }
+    }
+
+    renderStructuredWorkout();
+}
+
+function renderHomeProfile() {
+    const element = document.getElementById("workoutProfileHome");
+    if (!element) return;
+
+    const workout = activeStructuredWorkout || displayedStructuredWorkout;
+    const show = Boolean(workout) && !workout.manual;
+    element.classList.toggle("view-hidden", !show);
+
+    if (!show) {
+        homeProfileSignature = "";
+        return;
+    }
+
+    const signature = workout.intervals
+        .map(item => [item.durationSeconds, item.watts, item.endWatts, item.type].join(":"))
+        .join("|");
+    if (signature !== homeProfileSignature) {
+        homeProfileSignature = signature;
+        renderWorkoutProfile(element, workout.intervals);
+    }
+}
+
+
+// ------------------------------------------------------------
+// START-UP OF THE NEW FEATURES
+// ------------------------------------------------------------
+
+function initNewFeatures() {
+    loadFtp();
+
+    navTabs.forEach(tab => {
+        tab.addEventListener("click", () => showView(tab.dataset.nav));
+    });
+
+    if (ftpInput) {
+        ftpInput.addEventListener("change", () => setFtp(ftpInput.value));
+    }
+
+    if (librarySearchInput) {
+        librarySearchInput.addEventListener("input", () => {
+            librarySearchText = librarySearchInput.value;
+            renderWorkoutLibrary();
+        });
+    }
+    if (libraryFilterBar) libraryFilterBar.addEventListener("click", handleLibraryClick);
+    if (workoutLibraryGrid) workoutLibraryGrid.addEventListener("click", handleLibraryClick);
+
+    // Rows created before this code ran (none) or by the builder buttons.
+    intervalList.addEventListener("change", event => {
+        if (event.target.classList.contains("interval-type")) {
+            syncIntervalRowType(event.target.closest(".workout-interval"));
+            updateWorkoutSummary();
+        }
+    });
+
+    if (addRampButton) {
+        addRampButton.addEventListener("click", () => {
+            createIntervalRow(10, 120, { endWatts: 150 });
+        });
+    }
+    if (addFreeEffortButton) {
+        addFreeEffortButton.addEventListener("click", () => {
+            createIntervalRow(5, getFtp(), { type: "free" });
+        });
+    }
+    if (addSetButton) addSetButton.addEventListener("click", addRepeatSetFromInputs);
+
+    if (targetMinusButton) {
+        targetMinusButton.addEventListener("click", () => adjustCurrentTarget(-5));
+    }
+    if (targetPlusButton) {
+        targetPlusButton.addEventListener("click", () => adjustCurrentTarget(5));
+    }
+
+    initLiveRideControls();
+
+    decreaseButton.addEventListener("click", applyManualTargetFromDashboard);
+    increaseButton.addEventListener("click", applyManualTargetFromDashboard);
+    targetWattsInput.addEventListener("change", applyManualTargetFromDashboard);
+
+    renderLibraryFilters();
+    syncTargetAdjustControls();
+    updateBuilderExtras();
+    showView("ride");
+}
+
+
 // ------------------------------------------------------------
 // 17. INITIALISE THE APP
 // ------------------------------------------------------------
@@ -2764,6 +4696,8 @@ setConnectionStatus("NOT CONNECTED");
 setWorkoutState("ready");
 
 updateButtonStates();
+
+initNewFeatures();
 
 ticker = setInterval(updateWorkoutTimer, 200);
 
