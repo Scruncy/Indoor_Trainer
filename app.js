@@ -3156,7 +3156,6 @@ function repeatSet(times, on, off) {
 const WORKOUT_LIBRARY = [
     {
         id: "over-unders", name: "Over-Unders 3×12", category: "Threshold",
-        featured: true,
         description: "Alternate just under and just over threshold to teach your legs to clear fatigue while riding hard.",
         intervals: [
             { m: 12, p: 50, pe: 65, name: "Warm-up" },
