@@ -2908,7 +2908,7 @@ const liveTargetDisplay = document.getElementById("liveTargetDisplay");
 
 const LIBRARY_CATEGORIES = [
     "All", "Recovery", "Endurance", "Tempo",
-    "Threshold", "VO2 max", "Tests", "My workouts"
+    "Threshold", "VO2 Max", "Tests", "My workouts"
 ];
 
 const POWER_ZONES = [
@@ -2916,7 +2916,7 @@ const POWER_ZONES = [
     { id: 2, name: "Endurance", cls: "z2", from: 0.56, to: 0.75 },
     { id: 3, name: "Tempo",     cls: "z3", from: 0.76, to: 0.90 },
     { id: 4, name: "Threshold", cls: "z4", from: 0.91, to: 1.05 },
-    { id: 5, name: "VO2 max",   cls: "z5", from: 1.06, to: 1.20 },
+    { id: 5, name: "VO2 Max",   cls: "z5", from: 1.06, to: 1.20 },
     { id: 6, name: "Anaerobic", cls: "z6", from: 1.21, to: 1.50 }
 ];
 
@@ -3049,31 +3049,76 @@ function estimateWorkoutStats(intervals, ftp = getFtp()) {
 }
 
 // Draws the bar profile of a workout into a container element.
+
 function renderWorkoutProfile(container, intervals, ftp = getFtp()) {
     if (!container) return;
     container.innerHTML = "";
 
+    // Limit the number of bars on cards to prevent overflow.
+    const MAX_PROFILE_BARS = container.closest(".library-card") ? 56 : 120;
+    let profileIntervals = intervals;
+
+    if (intervals.length > MAX_PROFILE_BARS) {
+        const groupSize = Math.ceil(intervals.length / MAX_PROFILE_BARS);
+        profileIntervals = [];
+
+        for (let i = 0; i < intervals.length; i += groupSize) {
+            const group = intervals.slice(i, i + groupSize);
+            const durationSeconds = group.reduce(
+                (sum, item) => sum + item.durationSeconds, 0
+            );
+
+            const weightedWatts = group.reduce(
+                (sum, item) =>
+                    sum + getIntervalAverageWatts(item) * item.durationSeconds,
+                0
+            );
+
+            const averageWatts = durationSeconds
+                ? weightedWatts / durationSeconds
+                : 0;
+
+            const peakWatts = Math.max(...group.map(item =>
+                Math.max(
+                    item.watts,
+                    isRampInterval(item) ? item.endWatts : item.watts
+                )
+            ));
+
+            profileIntervals.push({
+                durationSeconds,
+                watts: Math.round(averageWatts),
+                profilePeakWatts: peakWatts,
+                name: `${group.length} intervals`,
+                type: group.some(item => item.type === "free")
+                    ? "free"
+                    : undefined
+            });
+        }
+    }
+
     const scaleMax = ftp * 1.5;
 
-    intervals.forEach(interval => {
+    profileIntervals.forEach(interval => {
         const high = Math.max(
             interval.watts,
-            isRampInterval(interval) ? interval.endWatts : interval.watts
+            interval.profilePeakWatts ||
+                (isRampInterval(interval) ? interval.endWatts : interval.watts)
         );
-        const low = Math.min(
-            interval.watts,
-            isRampInterval(interval) ? interval.endWatts : interval.watts
-        );
-        const average = getIntervalAverageWatts(interval);
 
+        const average = getIntervalAverageWatts(interval);
         const bar = document.createElement("i");
+
         bar.className = zoneClassForFraction(average / ftp);
-        bar.style.flex = String(interval.durationSeconds);
+        bar.style.flex = `${Math.max(1, interval.durationSeconds)} 1 0`;
+        bar.style.minWidth = "0";
         bar.style.height =
             Math.max(8, Math.min(100, (high / scaleMax) * 100)) + "%";
 
         if (isRampInterval(interval) && high > 0) {
+            const low = Math.min(interval.watts, interval.endWatts);
             const cut = (1 - low / high) * 100;
+
             bar.style.clipPath = interval.endWatts > interval.watts
                 ? `polygon(0 ${cut}%, 100% 0, 100% 100%, 0 100%)`
                 : `polygon(0 0, 100% ${cut}%, 100% 100%, 0 100%)`;
@@ -3081,18 +3126,16 @@ function renderWorkoutProfile(container, intervals, ftp = getFtp()) {
 
         if (interval.type === "free") bar.classList.add("free");
 
-        bar.title =
-            (interval.name ? interval.name + ": " : "") +
+        bar.title = (interval.name ? interval.name + ": " : "") +
             formatShortTime(interval.durationSeconds) + " · " +
             (interval.type === "free"
                 ? "free effort"
-                : isRampInterval(interval)
-                    ? interval.watts + "–" + interval.endWatts + " W"
-                    : interval.watts + " W");
+                : `${Math.round(average)} W`);
 
         container.appendChild(bar);
     });
 }
+
 
 
 // ------------------------------------------------------------
@@ -3173,11 +3216,11 @@ const WORKOUT_LIBRARY = [
         ]
     },
     {
-        id: "vo2-4x4", name: "VO2 Max 4×4", category: "VO2 max",
+        id: "vo2-4x4", name: "VO2 Max 4×4", category: "VO2 Max",
         description: "Pushes your maximum aerobic capacity with short, hard intervals.",
         intervals: [
             { m: 12, p: 60, name: "Warm-up" },
-            ...repeatSet(4, { m: 4, p: 115, name: "VO2 max" }, { m: 4, p: 50, name: "Recovery" }),
+            ...repeatSet(4, { m: 4, p: 115, name: "VO2 Max" }, { m: 4, p: 50, name: "Recovery" }),
             { m: 10, p: 45, name: "Cool-down" }
         ]
     },
@@ -3197,8 +3240,7 @@ const WORKOUT_LIBRARY = [
         description: "The quick FTP test. Power rises steadily until you can't continue, then press Stop. FTP is about 75% of your best minute.",
         intervals: [
             { m: 5, p: 45, name: "Warm-up" },
-            { m: 18, p: 50, pe: 152, role: "ramp", name: "Ramp" },
-            { m: 5, p: 40, name: "Cool-down" }
+            { m: 18, p: 50, pe: 152, role: "ramp", name: "Ramp" }
         ]
     },
     {
@@ -3214,11 +3256,453 @@ const WORKOUT_LIBRARY = [
     },
     {
         id: "test-vo2", name: "VO2 Max Test", category: "Tests", test: "vo2",
-        description: "One 5-minute maximal effort to estimate your top aerobic power and set targets for VO2 max sessions.",
+        description: "One 5-minute maximal effort to estimate your top aerobic power and set targets for VO2 Max sessions.",
         intervals: [
             { m: 15, p: 60, name: "Warm-up" },
             { m: 5, p: 120, free: true, role: "main", name: "5-minute effort" },
             { m: 10, p: 45, name: "Cool-down" }
+        ]
+    },
+    {
+        id: "classic-2x20", name: "2x20 FTP Intervals", category: "Threshold",
+        description: "A cycling training classic: two sustained 20-minute efforts near FTP.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            { m: 20, p: 95, name: "FTP interval 1" },
+            { m: 8, p: 50, name: "Recovery" },
+            { m: 20, p: 95, name: "FTP interval 2" },
+            { m: 17, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 2. 3 x 15 FTP
+    {
+        id: "classic-3x15", name: "3x15 FTP Intervals", category: "Threshold",
+        description: "Three long threshold efforts to build sustained power.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(3,
+                { m: 15, p: 95, name: "Threshold" },
+                { m: 5, p: 50, name: "Recovery" }
+            ),
+            { m: 10, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 3. 2 x 30 FTP
+    {
+        id: "classic-2x30", name: "2x30 FTP Intervals", category: "Threshold",
+        description: "A demanding long-duration threshold workout.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            { m: 30, p: 92, name: "Threshold 1" },
+            { m: 8, p: 50, name: "Recovery" },
+            { m: 30, p: 92, name: "Threshold 2" },
+            { m: 17, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 4. Sweet Spot Medium
+    {
+        id: "sst-medium-extended", name: "SST Medium Extended", category: "Threshold",
+        description: "Three sweet spot blocks for aerobic fitness and FTP development.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(3,
+                { m: 15, p: 90, name: "Sweet spot" },
+                { m: 5, p: 50, name: "Recovery" }
+            ),
+            { m: 10, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 5. Sweet Spot Long
+    {
+        id: "sst-long", name: "SST Long", category: "Threshold",
+        description: "Long sweet spot efforts with manageable recovery.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            { m: 25, p: 88, name: "Sweet spot 1" },
+            { m: 8, p: 50, name: "Recovery" },
+            { m: 25, p: 88, name: "Sweet spot 2" },
+            { m: 17, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 6. Four by fifteen
+    {
+        id: "4x15-sweetspot", name: "4x15 Sweet Spot", category: "Threshold",
+        description: "Four controlled sweet spot intervals for muscular endurance.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(4,
+                { m: 15, p: 90, name: "Sweet spot" },
+                { m: 4, p: 50, name: "Recovery" }
+            ),
+            { m: 11, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 7. Tempo endurance
+    {
+        id: "tempo-endurance", name: "Tempo Endurance", category: "Tempo",
+        description: "Long tempo blocks to improve aerobic endurance.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            { m: 25, p: 80, name: "Tempo 1" },
+            { m: 8, p: 55, name: "Recovery" },
+            { m: 25, p: 80, name: "Tempo 2" },
+            { m: 12, p: 50, name: "Cool-down" }
+        ]
+    },
+
+    // 8. Norwegian threshold intervals
+    {
+        id: "norwegian-threshold", name: "Norwegian Threshold", category: "Threshold",
+        description: "Controlled threshold intervals with repeatable efforts.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(4,
+                { m: 10, p: 95, name: "Threshold" },
+                { m: 5, p: 50, name: "Recovery" }
+            ),
+            { m: 15, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 9. Famous 40/20s
+    {
+        id: "famous-40-20", name: "Famous 40/20s", category: "VO2 Max",
+        description: "Repeated 40-second hard efforts and 20-second recoveries.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(10,
+                { m: 0.667, p: 120, name: "40 seconds hard" },
+                { m: 0.333, p: 50, name: "20 seconds recovery" }
+            ),
+            { m: 5, p: 50, name: "Set recovery" },
+            ...repeatSet(10,
+                { m: 0.667, p: 120, name: "40 seconds hard" },
+                { m: 0.333, p: 50, name: "20 seconds recovery" }
+            ),
+            { m: 5, p: 50, name: "Set recovery" },
+            ...repeatSet(10,
+                { m: 0.667, p: 120, name: "40 seconds hard" },
+                { m: 0.333, p: 50, name: "20 seconds recovery" }
+            ),
+            { m: 15, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 10. Six by two VO2
+    {
+        id: "6x2-vo2", name: "6x2 VO2 Max", category: "VO2 Max",
+        description: "Six high-intensity two-minute efforts.",
+        intervals: [
+            { m: 18, p: 55, name: "Warm-up" },
+            ...repeatSet(6,
+                { m: 2, p: 115, name: "VO2 effort" },
+                { m: 4, p: 50, name: "Recovery" }
+            ),
+            { m: 11, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 11. The Gorby inspired
+    {
+        id: "gorby-extended", name: "Gorby Extended", category: "VO2 Max",
+        description: "Five challenging five-minute VO2 Max intervals.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(5,
+                { m: 5, p: 110, name: "VO2 effort" },
+                { m: 5, p: 50, name: "Recovery" }
+            ),
+            { m: 15, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 12. Over and unders
+    {
+        id: "over-under-classic", name: "Classic Over-Unders", category: "Threshold",
+        description: "Alternate below and above FTP to develop threshold resilience.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(3,
+                { m: 6, p: 95, name: "Under" },
+                { m: 6, p: 105, name: "Over" }
+            ),
+            { m: 5, p: 50, name: "Recovery" },
+            { m: 15, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 13. Four by ten threshold
+    {
+        id: "4x10-threshold", name: "4x10 Threshold", category: "Threshold",
+        description: "Four ten-minute threshold intervals.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(4,
+                { m: 10, p: 100, name: "Threshold" },
+                { m: 5, p: 50, name: "Recovery" }
+            ),
+            { m: 15, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 14. Three by twenty sweet spot
+    {
+        id: "3x20-sweetspot", name: "3x20 Sweet Spot", category: "Threshold",
+        description: "Three long sweet spot efforts for endurance and FTP.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(3,
+                { m: 20, p: 88, name: "Sweet spot" },
+                { m: 5, p: 50, name: "Recovery" }
+            ),
+            { m: 10, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 15. Two by twenty-five
+    {
+        id: "2x25-threshold", name: "2x25 Threshold", category: "Threshold",
+        description: "Long sustained efforts close to FTP.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            { m: 25, p: 95, name: "Threshold 1" },
+            { m: 8, p: 50, name: "Recovery" },
+            { m: 25, p: 95, name: "Threshold 2" },
+            { m: 17, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 16. Reinstein inspired
+    {
+        id: "reinstein-style", name: "Reinstein Over-Unders", category: "Threshold",
+        description: "Repeated two-minute under-threshold and one-minute over-threshold efforts.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(3,
+                { m: 8, p: 95, name: "Under-over block" },
+                { m: 5, p: 50, name: "Recovery" }
+            ),
+            { m: 15, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 17. Long endurance
+    {
+        id: "endurance-90", name: "90 Minute Endurance", category: "Endurance",
+        description: "Steady aerobic endurance riding.",
+        intervals: [
+            { m: 10, p: 55, name: "Warm-up" },
+            { m: 70, p: 65, name: "Endurance" },
+            { m: 10, p: 50, name: "Cool-down" }
+        ]
+    },
+
+    // 18. Pettit inspired
+    {
+        id: "pettit-style", name: "Pettit Style Endurance", category: "Endurance",
+        description: "An easy aerobic session with a few controlled cadence changes.",
+        intervals: [
+            { m: 10, p: 55, name: "Warm-up" },
+            { m: 15, p: 65, name: "Endurance" },
+            { m: 5, p: 70, name: "High cadence" },
+            { m: 15, p: 65, name: "Endurance" },
+            { m: 5, p: 70, name: "High cadence" },
+            { m: 10, p: 65, name: "Endurance" },
+            { m: 10, p: 50, name: "Cool-down" }
+        ]
+    },
+
+    // 19. Baxter inspired
+    {
+        id: "baxter-style", name: "Baxter Endurance", category: "Endurance",
+        description: "Variable aerobic riding with small changes in intensity.",
+        intervals: [
+            { m: 10, p: 55, name: "Warm-up" },
+            ...repeatSet(3,
+                { m: 15, p: 70, name: "Endurance block" },
+                { m: 5, p: 60, name: "Easy endurance" }
+            ),
+            { m: 10, p: 50, name: "Cool-down" }
+        ]
+    },
+
+    // 20. Endurance with cadence
+    {
+        id: "cadence-endurance", name: "Cadence Endurance", category: "Endurance",
+        description: "Aerobic endurance with alternating cadence-focused blocks.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            { m: 15, p: 65, name: "Normal cadence" },
+            { m: 10, p: 65, name: "High cadence" },
+            { m: 15, p: 65, name: "Normal cadence" },
+            { m: 10, p: 65, name: "Low cadence" },
+            { m: 15, p: 65, name: "Normal cadence" },
+            { m: 10, p: 50, name: "Cool-down" }
+        ]
+    },
+
+    // 21. Strength endurance
+    {
+        id: "strength-endurance-90", name: "Strength Endurance", category: "Tempo",
+        description: "Controlled low-cadence muscular endurance intervals.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(4,
+                { m: 10, p: 85, name: "Low cadence tempo" },
+                { m: 5, p: 55, name: "Recovery" }
+            ),
+            { m: 15, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 22. Tempo with surges
+    {
+        id: "tempo-surges", name: "Tempo with Surges", category: "Tempo",
+        description: "Tempo riding interrupted by short harder efforts.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(5,
+                { m: 8, p: 80, name: "Tempo" },
+                { m: 2, p: 105, name: "Surge" }
+            ),
+            { m: 15, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 23. Race simulation
+    {
+        id: "race-simulation", name: "Race Simulation", category: "Endurance",
+        description: "A varied session combining endurance, tempo and threshold surges.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            { m: 20, p: 75, name: "Steady race pace" },
+            { m: 3, p: 110, name: "Attack" },
+            { m: 12, p: 70, name: "Settle in" },
+            { m: 3, p: 115, name: "Attack" },
+            { m: 15, p: 80, name: "Tempo chase" },
+            { m: 5, p: 120, name: "Final push" },
+            { m: 12, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 24. Climbing repeats
+    {
+        id: "climbing-repeats", name: "Climbing Repeats", category: "Tempo",
+        description: "Sustained climbing efforts at sweet spot and threshold intensity.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(3,
+                { m: 12, p: 95, name: "Climb" },
+                { m: 6, p: 50, name: "Descent recovery" }
+            ),
+            { m: 15, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 25. Sprint endurance
+    {
+        id: "sprint-endurance", name: "Sprint Endurance", category: "VO2 Max",
+        description: "Short sprint efforts inside a longer aerobic workout.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(6,
+                { m: 1, p: 150, name: "Sprint" },
+                { m: 6, p: 60, name: "Recovery" }
+            ),
+            { m: 15, p: 50, name: "Endurance" },
+            { m: 10, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 26. Anaerobic capacity
+    {
+        id: "anaerobic-capacity-long", name: "Anaerobic Capacity", category: "VO2 Max",
+        description: "Repeated high-power efforts with generous recovery.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(8,
+                { m: 1, p: 140, name: "Hard effort" },
+                { m: 4, p: 50, name: "Recovery" }
+            ),
+            { m: 15, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 27. Thirty fifteen intervals
+    {
+        id: "30-15-intervals", name: "30/15 Intervals", category: "VO2 Max",
+        description: "Short repeated efforts designed to accumulate high-intensity time.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(16,
+                { m: 0.5, p: 125, name: "30 seconds hard" },
+                { m: 0.25, p: 50, name: "15 seconds recovery" }
+            ),
+            { m: 5, p: 50, name: "Set recovery" },
+            ...repeatSet(16,
+                { m: 0.5, p: 125, name: "30 seconds hard" },
+                { m: 0.25, p: 50, name: "15 seconds recovery" }
+            ),
+            { m: 5, p: 50, name: "Set recovery" },
+            ...repeatSet(16,
+                { m: 0.5, p: 125, name: "30 seconds hard" },
+                { m: 0.25, p: 50, name: "15 seconds recovery" }
+            ),
+            { m: 15, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 28. Threshold progression
+    {
+        id: "threshold-progression", name: "Threshold Progression", category: "Threshold",
+        description: "Progressively longer threshold work to build sustained power.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            { m: 10, p: 90, name: "Threshold build 1" },
+            { m: 5, p: 50, name: "Recovery" },
+            { m: 15, p: 95, name: "Threshold build 2" },
+            { m: 5, p: 50, name: "Recovery" },
+            { m: 20, p: 98, name: "Threshold build 3" },
+            { m: 15, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 29. Paris-Roubaix inspired
+    {
+        id: "roubaix-inspired", name: "Paris-Roubaix Endurance", category: "VO2 Max",
+        description: "A race-style session with endurance, tempo and repeated cobbled-sector efforts.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            { m: 15, p: 75, name: "Endurance" },
+            { m: 5, p: 105, name: "Hard sector" },
+            { m: 10, p: 65, name: "Recovery" },
+            { m: 5, p: 110, name: "Hard sector" },
+            { m: 10, p: 70, name: "Endurance" },
+            { m: 5, p: 115, name: "Hard sector" },
+            { m: 10, p: 75, name: "Tempo" },
+            { m: 5, p: 120, name: "Final effort" },
+            { m: 10, p: 45, name: "Cool-down" }
+        ]
+    },
+
+    // 30. Owl-inspired threshold workout
+    {
+        id: "owl-threshold", name: "Owl Threshold", category: "Threshold",
+        description: "Threshold intervals with hard starts to practise settling into sustained efforts.",
+        intervals: [
+            { m: 15, p: 55, name: "Warm-up" },
+            ...repeatSet(5,
+                { m: 0.5, p: 140, name: "Hard start" },
+                { m: 8.5, p: 95, name: "Threshold" }
+            ),
+            { m: 5, p: 50, name: "Recovery" },
+            { m: 15, p: 45, name: "Cool-down" }
         ]
     }
 ];
@@ -3858,7 +4342,7 @@ function analyseTest(workout, recording, stopped) {
         result.headlineLabel = "5-MINUTE POWER";
         result.formula = "Your 5-minute average power was " + watts(main.avg) +
             ", which is " + Math.round(main.avg / ftp * 100) +
-            "% of your FTP (" + ftp + " W). Use it as a reference for VO2 max intervals.";
+            "% of your FTP (" + ftp + " W). Use it as a reference for VO2 Max intervals.";
         result.tiles = [
             ["5-min power", watts(main.avg)],
             ["% of FTP", Math.round(main.avg / ftp * 100) + "%"],

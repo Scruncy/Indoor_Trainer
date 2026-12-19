@@ -884,13 +884,18 @@ header { gap: 20px; flex-wrap: wrap; }
     position: relative;
     display: flex;
     align-items: flex-end;
-    gap: 2px;
+    gap: 1px;
     height: 72px;
+    width: 100%;
+    min-width: 0;
+    overflow: hidden;
 }
+
 .profile-bars i {
     display: block;
-    min-width: 2px;
-    border-radius: 3px 3px 0 0;
+    min-width: 0;
+    flex-shrink: 1;
+    border-radius: 2px 2px 0 0;
 }
 .profile-bars i.free {
     background-image: repeating-linear-gradient(
