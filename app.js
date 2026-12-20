@@ -63,6 +63,11 @@ let lastFitExportUrl = null;
 
 let savedWorkouts = [];
 
+// Free ride (trainer simulation mode). freeRideActive is true while the last
+// mode sent to the trainer was simulation instead of ERG.
+let freeRideActive = false;
+let trainerModeToken = 0;
+
 const STORAGE_KEY = "paceSavedWorkouts";
 
 
@@ -550,7 +555,19 @@ function handleControlPointResponse(event) {
 }
 
 
-async function sendControlCommand(command) {
+// Commands are queued so two callers (for example the free ride resistance
+// update and a workout resuming) can never collide.
+let controlCommandQueue = Promise.resolve();
+
+function sendControlCommand(command) {
+    const run = () => sendControlCommandNow(command);
+    const result = controlCommandQueue.then(run, run);
+    controlCommandQueue = result.catch(() => {});
+    return result;
+}
+
+
+async function sendControlCommandNow(command) {
     if (!trainerControlPoint) {
         throw new Error("Trainer control point is not available.");
     }
@@ -603,6 +620,10 @@ async function requestTrainerControl() {
 
 
 async function setTrainerPower(watts) {
+    // Target power (ERG) replaces simulation mode.
+    trainerModeToken++;
+    freeRideActive = false;
+
     await requestTrainerControl();
 
     const buffer = new ArrayBuffer(2);
@@ -636,16 +657,33 @@ async function stopTrainer() {
     await sendControlCommand([0x08, 0x01]);
 }
 
-async function switchToFreeRide() {
-    await sendControlCommand([
-        0x11,
-        0x00, 0x00, // Wind speed: 0
-        0x00, 0x00, // Grade: 0%
-        40,         // Rolling resistance
-        51          // Wind resistance coefficient
-    ]);
+async function switchToFreeRide(options = {}) {
+    const { start = true } = options;
 
-    console.log("Trainer switched to free ride.");
+    // Several commands may be in flight (for example a workout starting right
+    // after connecting). The newest mode request wins.
+    const token = ++trainerModeToken;
+
+    // A trainer that was stopped can ignore simulation settings until it is
+    // started again, so start it first unless it is known to be running.
+    if (start) {
+        try {
+            await startTrainer();
+        } catch (error) {
+            console.warn("Could not start trainer before free ride:", error);
+        }
+    }
+
+    if (token !== trainerModeToken) return;
+
+    freeRideSmoothedCadence = Number.isFinite(latestCadenceRpm) ? latestCadenceRpm : 0;
+    await sendFreeRideParameters(computeFreeRideGradePercent());
+
+    if (token === trainerModeToken) {
+        freeRideActive = true;
+        updateFreeRideUi();
+        console.log("Trainer switched to free ride.");
+    }
 }
 
 
@@ -712,6 +750,13 @@ async function connectTrainer() {
 
         setConnectionStatus("CONNECTED");
 
+        // Start in free ride so the chosen drivetrain and feel apply right away.
+        try {
+            await switchToFreeRide();
+        } catch (error) {
+            console.warn("Could not start free ride after connecting:", error);
+        }
+
         console.log("Connected to:", trainerDevice.name);
 
     } catch (error) {
@@ -742,6 +787,8 @@ function handleDisconnect() {
     trainerServer = null;
     trainerControlPoint = null;
     trainerControlled = false;
+    freeRideActive = false;
+    lastFreeRideGradeSent = null;
 
     manualERGActive = false;
     activeStructuredWorkout = null;
@@ -2362,7 +2409,7 @@ function renderStructuredWorkout() {
         progressFill.style.width = progress + "%";
 
         card.querySelector("h4").textContent = workout.manual
-            ? "Manual ERG"
+            ? (workout.freeRide ? "Free ride" : "Manual ERG")
             : "Interval " + (index + 1) +
               (interval.name ? " · " + interval.name : "") +
               " · " + formatShortTime(interval.durationSeconds);
@@ -2463,6 +2510,7 @@ async function startStructuredWorkout(workout) {
             completed: false,
             test: workout.test || null,
             manual: Boolean(workout.manual),
+            freeRide: Boolean(workout.freeRide),
             description: workout.description || ""
         };
 
@@ -2789,6 +2837,9 @@ async function updateWorkoutTimer() {
     renderHomeProfile();
     updateCaloriesDisplays();
     watchWorkoutEnd();
+    trackFreeRideCadence();
+    updateFreeRideResistance();
+    updateFreeRideUi();
 
     if (!activeStructuredWorkout || !structuredWorkoutRunning) {
         return;
@@ -4110,7 +4161,7 @@ function updateBuilderExtras() {
 async function startTrainerForInterval(interval, elapsedMs = 0) {
     if (interval.type === "free") {
         await startTrainer();
-        await switchToFreeRide();
+        await switchToFreeRide({ start: false });
         return;
     }
     await setTrainerPower(getIntervalWattsAt(interval, elapsedMs));
@@ -4119,7 +4170,7 @@ async function startTrainerForInterval(interval, elapsedMs = 0) {
 
 async function applyIntervalTarget(interval, elapsedMs = 0) {
     if (interval.type === "free") {
-        await switchToFreeRide();
+        await switchToFreeRide({ start: false });
         return;
     }
     await setTrainerPower(getIntervalWattsAt(interval, elapsedMs));
@@ -4141,16 +4192,29 @@ function syncTargetAdjustControls() {
     const interval = activeStructuredWorkout
         ? activeStructuredWorkout.intervals[structuredIntervalIndex]
         : null;
-    const adjustable = Boolean(interval) && interval.type !== "free";
+    const gearing = isGearShiftingInFreeInterval(interval);
+    const adjustable = (Boolean(interval) && interval.type !== "free") || gearing;
 
-    if (targetMinusButton) targetMinusButton.disabled = !adjustable;
-    if (targetPlusButton) targetPlusButton.disabled = !adjustable;
+    if (targetMinusButton) {
+        targetMinusButton.disabled = !adjustable;
+        setText(targetMinusButton, gearing ? "Easier gear" : "−5 W");
+        targetMinusButton.setAttribute("aria-label",
+            gearing ? "Shift to an easier gear" : "Lower target by 5 watts");
+    }
+    if (targetPlusButton) {
+        targetPlusButton.disabled = !adjustable;
+        setText(targetPlusButton, gearing ? "Harder gear" : "+5 W");
+        targetPlusButton.setAttribute("aria-label",
+            gearing ? "Shift to a harder gear" : "Raise target by 5 watts");
+    }
 
     if (liveTargetDisplay) {
         if (!interval) {
             liveTargetDisplay.textContent = "--";
         } else if (interval.type === "free") {
-            liveTargetDisplay.textContent = "Free effort";
+            liveTargetDisplay.textContent = usesVirtualGears()
+                ? "Free effort · gear " + (freeRide.gearIndex + 1)
+                : "Free effort";
         } else {
             liveTargetDisplay.textContent =
                 getIntervalWattsAt(interval, getCurrentIntervalElapsedMs()) + " W";
@@ -4193,6 +4257,13 @@ async function adjustCurrentTarget(delta) {
     if (!activeStructuredWorkout) return;
 
     const interval = activeStructuredWorkout.intervals[structuredIntervalIndex];
+
+    // In a free effort with a cog, +/- shifts virtual gears instead.
+    if (isGearShiftingInFreeInterval(interval)) {
+        shiftVirtualGear(delta > 0 ? 1 : -1);
+        return;
+    }
+
     if (!interval || interval.type === "free") return;
 
     const clamp = value => Math.max(0, Math.min(2000, Math.round(value)));
@@ -4843,12 +4914,25 @@ function renderLiveRide() {
     setText(L("liveHeartRate"), Number.isFinite(latestHeartRateBpm) ? String(Math.round(latestHeartRateBpm)) : "---");
 
     const free = interval.type === "free";
+    const gearing = isGearShiftingInFreeInterval(interval);
+    const freePanel = L("liveFreeRide");
+    if (freePanel) freePanel.classList.toggle("view-hidden", !free);
     setText(L("liveTargetValue"), free
-        ? "Free effort"
+        ? (usesVirtualGears()
+            ? "Gear " + (freeRide.gearIndex + 1) + " of " + VIRTUAL_GEARS.length
+            : "Free effort")
         : getIntervalWattsAt(interval, getCurrentIntervalElapsedMs()) + " W");
-    setText(L("liveTargetNote"), free ? "No target: you set the pace." : "");
-    L("liveMinus").disabled = free;
-    L("livePlus").disabled = free;
+    setText(L("liveTargetNote"), free
+        ? (usesVirtualGears() ? "Free effort: shift gears to change resistance." : "No target: you set the pace.")
+        : "");
+    L("liveMinus").disabled = free && !gearing;
+    L("livePlus").disabled = free && !gearing;
+    setText(L("liveMinus"), gearing ? "−1" : "−5");
+    setText(L("livePlus"), gearing ? "+1" : "+5");
+    L("liveMinus").setAttribute("aria-label",
+        gearing ? "Shift to an easier gear" : "Lower target by 5 watts");
+    L("livePlus").setAttribute("aria-label",
+        gearing ? "Shift to a harder gear" : "Raise target by 5 watts");
 
     const remainingMs = structuredIntervalRemainingMs -
         (structuredWorkoutRunning && structuredIntervalStartedAt !== null
@@ -4953,7 +5037,12 @@ let energyCache = { recording: null, length: -1, lastTime: 0, kj: 0 };
 let workoutWasActive = false;
 
 function isManualSession() {
-    return Boolean(activeStructuredWorkout && activeStructuredWorkout.manual);
+    // The ERG manual session only; a free ride session has no target to edit.
+    return Boolean(
+        activeStructuredWorkout &&
+        activeStructuredWorkout.manual &&
+        !activeStructuredWorkout.freeRide
+    );
 }
 
 async function startManualSession(watts) {
@@ -5152,6 +5241,437 @@ function renderHomeProfile() {
 }
 
 
+// ============================================================
+// 16B. FREE RIDE: FEEL, GRADE ADJUSTMENT AND VIRTUAL GEARS
+// Free ride is the trainer's simulation mode (flat road, no target
+// power). It is used whenever no workout is controlling the trainer
+// and during free-effort intervals.
+//
+// With a cassette you shift on the bike. With a single cog there is
+// nothing to shift, so "virtual gears" are emulated here: the app
+// changes the simulated grade so the trainer produces the resistance
+// a different gear would have given at the same cadence.
+// ============================================================
+
+const FREE_RIDE_STORAGE_KEY = "scruncyFreeRide";
+
+// Resistance presets. crr is in 0.0001 units and cw in 0.01 kg/m, which
+// is how the FTMS simulation command expects them. "Normal" equals the
+// values that were previously hard-coded, so nothing changes by default.
+const FREE_RIDE_FEEL = {
+    light:  { label: "Light",  grade: 0,   crr: 30, cw: 40 },
+    normal: { label: "Normal", grade: 0,   crr: 40, cw: 51 },
+    firm:   { label: "Firm",   grade: 1.5, crr: 50, cw: 65 }
+};
+
+// Virtual gear ratios (chainring / cog), about 10% apart. The neutral
+// gear is the one the trainer's own fixed gearing is assumed to match:
+// there the trainer behaves exactly as it did before. Higher gears add
+// resistance at the same cadence and lower gears take it away.
+// If gear 7 does not feel "normal" on your cog, change NEUTRAL_GEAR_INDEX.
+const VIRTUAL_GEARS = [1.40, 1.55, 1.70, 1.90, 2.10, 2.35, 2.60, 2.90, 3.20, 3.55, 3.90, 4.30];
+const NEUTRAL_GEAR_INDEX = 6;
+
+const WHEEL_CIRCUMFERENCE_M = 2.096;   // 700x25c
+const VIRTUAL_MASS_KG = 80;            // rider + bike, used only for the gear maths
+const GRAVITY = 9.81;
+
+const MIN_FREE_RIDE_GRADE = -10;       // % sent to the trainer
+const MAX_FREE_RIDE_GRADE = 25;
+const GRADE_TRIM_MIN = -5;             // % the rider can add or remove
+const GRADE_TRIM_MAX = 10;
+const GRADE_TRIM_STEP = 0.5;
+
+const FREE_RIDE_UPDATE_MS = 1000;      // at most one resistance update per second
+const FREE_RIDE_MIN_GRADE_CHANGE = 0.15;
+
+let freeRide = {
+    drivetrain: "cassette",            // "cassette" or "cog"
+    feel: "normal",
+    gearIndex: NEUTRAL_GEAR_INDEX,
+    gradeTrim: 0
+};
+let freeRideSmoothedCadence = 0;
+let lastFreeRideGradeSent = null;
+let lastFreeRideSentAt = 0;
+let freeRideUpdateBusy = false;
+
+function loadFreeRideSettings() {
+    try {
+        const stored = JSON.parse(localStorage.getItem(FREE_RIDE_STORAGE_KEY) || "null");
+        if (!stored || typeof stored !== "object") return;
+
+        if (stored.drivetrain === "cog" || stored.drivetrain === "cassette") {
+            freeRide.drivetrain = stored.drivetrain;
+        }
+        if (FREE_RIDE_FEEL[stored.feel]) {
+            freeRide.feel = stored.feel;
+        }
+        if (Number.isInteger(stored.gearIndex) &&
+            stored.gearIndex >= 0 && stored.gearIndex < VIRTUAL_GEARS.length) {
+            freeRide.gearIndex = stored.gearIndex;
+        }
+        if (typeof stored.gradeTrim === "number" && Number.isFinite(stored.gradeTrim)) {
+            freeRide.gradeTrim = Math.min(
+                GRADE_TRIM_MAX,
+                Math.max(GRADE_TRIM_MIN, Math.round(stored.gradeTrim * 2) / 2)
+            );
+        }
+    } catch (error) {
+        console.warn("Could not read free ride settings:", error);
+    }
+}
+
+function saveFreeRideSettings() {
+    try {
+        localStorage.setItem(FREE_RIDE_STORAGE_KEY, JSON.stringify(freeRide));
+    } catch (error) {
+        console.warn("Could not save free ride settings:", error);
+    }
+}
+
+function usesVirtualGears() {
+    return freeRide.drivetrain === "cog";
+}
+
+function getFreeRideFeel() {
+    return FREE_RIDE_FEEL[freeRide.feel] || FREE_RIDE_FEEL.normal;
+}
+
+function clampFreeRideGrade(percent) {
+    return Math.min(MAX_FREE_RIDE_GRADE, Math.max(MIN_FREE_RIDE_GRADE, percent));
+}
+
+// Grade (in %) to send to the trainer right now.
+//
+// The rider is imagined on a flat road (plus any grade adjustment) in
+// the chosen virtual gear. At speed v_virtual the road asks for the force
+// F_virtual. The trainer's flywheel turns at v_trainer for the same
+// cadence, so it has to apply F_virtual * (v_virtual / v_trainer), which
+// is simply F_virtual * (virtual ratio / trainer ratio). We then solve the
+// trainer's own simulation equation for the grade that gives that force.
+function computeFreeRideGradePercent() {
+    const feel = getFreeRideFeel();
+    const roadGrade = feel.grade + freeRide.gradeTrim;
+
+    if (!usesVirtualGears() || freeRide.gearIndex === NEUTRAL_GEAR_INDEX) {
+        return clampFreeRideGrade(roadGrade);
+    }
+
+    const crr = feel.crr / 10000;
+    const cw = feel.cw / 100;
+    const weight = VIRTUAL_MASS_KG * GRAVITY;
+
+    const trainerRatio = VIRTUAL_GEARS[NEUTRAL_GEAR_INDEX];
+    const ratio = VIRTUAL_GEARS[freeRide.gearIndex] / trainerRatio;
+
+    const trainerSpeed =
+        freeRideSmoothedCadence * trainerRatio * WHEEL_CIRCUMFERENCE_M / 60;
+    const virtualSpeed = trainerSpeed * ratio;
+
+    const virtualForce =
+        weight * (crr + roadGrade / 100) + cw * virtualSpeed * virtualSpeed;
+    const trainerForce = virtualForce * ratio;
+    const trainerGrade =
+        (trainerForce - cw * trainerSpeed * trainerSpeed) / weight - crr;
+
+    return clampFreeRideGrade(trainerGrade * 100);
+}
+
+function getVirtualSpeedKmh() {
+    const cadence = Number.isFinite(latestCadenceRpm) ? latestCadenceRpm : 0;
+    const ratio = VIRTUAL_GEARS[freeRide.gearIndex];
+    return cadence * ratio * WHEEL_CIRCUMFERENCE_M * 0.06;
+}
+
+async function sendFreeRideParameters(gradePercent) {
+    const feel = getFreeRideFeel();
+
+    const bytes = new Uint8Array(7);
+    const view = new DataView(bytes.buffer);
+    view.setUint8(0, 0x11);                                    // Set Indoor Bike Simulation Parameters
+    view.setInt16(1, 0, true);                                 // Wind speed: 0
+    view.setInt16(3, Math.round(gradePercent * 100), true);    // Grade, 0.01 % units
+    view.setUint8(5, feel.crr);                                // Rolling resistance
+    view.setUint8(6, feel.cw);                                 // Wind resistance coefficient
+
+    lastFreeRideSentAt = Date.now();
+    await sendControlCommand(bytes);
+    lastFreeRideGradeSent = gradePercent;
+}
+
+function trackFreeRideCadence() {
+    const cadence = Number.isFinite(latestCadenceRpm) ? latestCadenceRpm : 0;
+    // Called every 200 ms: smooth so resistance does not jitter with cadence.
+    freeRideSmoothedCadence += (cadence - freeRideSmoothedCadence) * 0.25;
+    if (freeRideSmoothedCadence < 0.5) freeRideSmoothedCadence = 0;
+}
+
+// Called every timer tick. With virtual gears the right grade depends on
+// cadence, so it is refreshed about once a second while free ride is on.
+async function updateFreeRideResistance(force = false) {
+    if (!freeRideActive || freeRideUpdateBusy || advancingInterval) return;
+    if (!trainerServer || !trainerServer.connected || !trainerControlled) return;
+
+    const now = Date.now();
+    if (!force) {
+        if (pendingControlResolve) return;
+        if (now - lastFreeRideSentAt < FREE_RIDE_UPDATE_MS) return;
+    }
+
+    const grade = computeFreeRideGradePercent();
+    if (!force && lastFreeRideGradeSent !== null &&
+        Math.abs(grade - lastFreeRideGradeSent) < FREE_RIDE_MIN_GRADE_CHANGE) {
+        return;
+    }
+
+    freeRideUpdateBusy = true;
+    try {
+        await sendFreeRideParameters(grade);
+    } catch (error) {
+        console.warn("Free ride resistance update failed:", error);
+    } finally {
+        freeRideUpdateBusy = false;
+    }
+}
+
+function applyFreeRideChange() {
+    saveFreeRideSettings();
+    updateFreeRideUi();
+
+    if (!trainerServer || !trainerServer.connected || !trainerControlled) return;
+
+    if (freeRideActive) {
+        updateFreeRideResistance(true);
+    } else if (!activeStructuredWorkout) {
+        switchToFreeRide().catch(error => {
+            console.warn("Could not apply free ride settings:", error);
+        });
+    }
+    // While a workout holds the trainer in ERG the settings are stored and
+    // used the next time free ride starts.
+}
+
+function setDrivetrain(value) {
+    if (value !== "cassette" && value !== "cog") return;
+    if (freeRide.drivetrain === value) return;
+    freeRide.drivetrain = value;
+    applyFreeRideChange();
+}
+
+function setFreeRideFeel(value) {
+    if (!FREE_RIDE_FEEL[value] || freeRide.feel === value) return;
+    freeRide.feel = value;
+    applyFreeRideChange();
+}
+
+function shiftVirtualGear(direction) {
+    if (!usesVirtualGears()) return false;
+
+    const next = Math.min(
+        VIRTUAL_GEARS.length - 1,
+        Math.max(0, freeRide.gearIndex + direction)
+    );
+    if (next === freeRide.gearIndex) return false;
+
+    freeRide.gearIndex = next;
+    applyFreeRideChange();
+    return true;
+}
+
+function adjustGradeTrim(direction) {
+    const next = Math.round((freeRide.gradeTrim + direction * GRADE_TRIM_STEP) * 10) / 10;
+    const clamped = Math.min(GRADE_TRIM_MAX, Math.max(GRADE_TRIM_MIN, next));
+    if (clamped === freeRide.gradeTrim) return;
+
+    freeRide.gradeTrim = clamped;
+    applyFreeRideChange();
+}
+
+// True while a free-effort interval is running and the rider can shift.
+function isGearShiftingInFreeInterval(interval) {
+    return Boolean(interval) &&
+        interval.type === "free" &&
+        usesVirtualGears() &&
+        freeRideActive;
+}
+
+function formatGrade(value, showPlus) {
+    const rounded = Math.round(value * 10) / 10;
+    const sign = rounded < 0 ? "\u2212" : (showPlus && rounded > 0 ? "+" : "");
+    return sign + Math.abs(rounded).toFixed(1) + "%";
+}
+
+function isFreeRideSession() {
+    return Boolean(activeStructuredWorkout && activeStructuredWorkout.freeRide);
+}
+
+// True when the free ride controls are the relevant ones: no workout is
+// running, a free ride session is running, or the current interval of a
+// workout is a free effort.
+function isFreeRideContext() {
+    if (!activeStructuredWorkout || activeStructuredWorkout.freeRide) return true;
+    const interval = activeStructuredWorkout.intervals[structuredIntervalIndex];
+    return Boolean(interval) && interval.type === "free";
+}
+
+// A free ride session is a recorded workout made of one open-ended free
+// effort. It reuses the manual-session screen (no workout profile, elapsed
+// time only), autopause and the FIT file.
+function startFreeRideSession() {
+    return startStructuredWorkout({
+        name: "Free ride",
+        manual: true,
+        freeRide: true,
+        description: "",
+        intervals: [{
+            durationSeconds: MANUAL_SESSION_SECONDS,
+            watts: 0,
+            type: "free",
+            name: "Free ride"
+        }]
+    });
+}
+
+function stopFreeRideSession() {
+    if (isFreeRideSession()) return stopStructuredWorkout();
+}
+
+// Both copies of the panel (Ride page and live workout screen) share the
+// same markup and are updated together.
+function updateFreeRideUi() {
+    const panels = document.querySelectorAll(".free-ride-panel");
+    if (panels.length === 0) return;
+
+    const connected = Boolean(trainerServer && trainerServer.connected && trainerControlled);
+    const gears = usesVirtualGears();
+    const session = isFreeRideSession();
+
+    let status = "TRAINER NOT CONNECTED";
+    if (connected) {
+        if (freeRideActive && lastFreeRideGradeSent !== null) {
+            status = "FREE RIDE \u00b7 " + formatGrade(lastFreeRideGradeSent, false) + " GRADE";
+        } else {
+            status = activeStructuredWorkout ? "ERG IN USE" : "STANDBY";
+        }
+    }
+
+    const cadence = Number.isFinite(latestCadenceRpm) ? latestCadenceRpm : 0;
+    const speedText = cadence > 0 ? String(Math.round(getVirtualSpeedKmh())) : "--";
+    const gearNote =
+        (freeRide.gearIndex === NEUTRAL_GEAR_INDEX ? "Matches the trainer's own feel. " : "") +
+        "Virtual speed " + speedText + " km/h";
+
+    const help = gears
+        ? "Applies when no workout is controlling the trainer and during free-effort intervals. " +
+          "Shift here or with the \u2191 and \u2193 keys. Gear " + (NEUTRAL_GEAR_INDEX + 1) +
+          " keeps the trainer's own resistance; higher gears add resistance at the same cadence, lower gears take it away."
+        : "Applies when no workout is controlling the trainer and during free-effort intervals. " +
+          "Feel and grade adjustment change how much resistance the trainer simulates. Shift on your bike as usual.";
+
+    panels.forEach(panel => {
+        const part = name => panel.querySelector('[data-fr="' + name + '"]');
+        const action = name => panel.querySelector('[data-fr-action="' + name + '"]');
+
+        setText(part("status"), status);
+
+        panel.querySelectorAll("[data-drivetrain]").forEach(button => {
+            const active = button.dataset.drivetrain === freeRide.drivetrain;
+            button.classList.toggle("active", active);
+            button.setAttribute("aria-pressed", String(active));
+        });
+        panel.querySelectorAll("[data-feel]").forEach(button => {
+            const active = button.dataset.feel === freeRide.feel;
+            button.classList.toggle("active", active);
+            button.setAttribute("aria-pressed", String(active));
+        });
+
+        const gearGroup = part("gear-group");
+        if (gearGroup) gearGroup.classList.toggle("view-hidden", !gears);
+        setText(part("gear-value"), String(freeRide.gearIndex + 1));
+        setText(part("gear-of"), " / " + VIRTUAL_GEARS.length);
+        setText(part("gear-note"), gearNote);
+
+        const gearDown = action("gear-down");
+        const gearUp = action("gear-up");
+        if (gearDown) gearDown.disabled = freeRide.gearIndex <= 0;
+        if (gearUp) gearUp.disabled = freeRide.gearIndex >= VIRTUAL_GEARS.length - 1;
+
+        setText(part("grade-value"), formatGrade(freeRide.gradeTrim, true));
+        const gradeDown = action("grade-down");
+        const gradeUp = action("grade-up");
+        if (gradeDown) gradeDown.disabled = freeRide.gradeTrim <= GRADE_TRIM_MIN;
+        if (gradeUp) gradeUp.disabled = freeRide.gradeTrim >= GRADE_TRIM_MAX;
+
+        setText(part("help"), help);
+
+        const start = action("start-session");
+        const stop = action("stop-session");
+        if (start) start.disabled = !connected || Boolean(activeStructuredWorkout);
+        if (stop) stop.disabled = !session;
+    });
+}
+
+// The live workout screen shows a copy of the Ride feel card, without the
+// session buttons. It is only visible during a free-effort interval.
+function buildLiveFreeRidePanel() {
+    const source = document.querySelector(".free-ride-card");
+    const target = document.getElementById("liveFreeRide");
+    if (!source || !target) return;
+
+    target.innerHTML = source.innerHTML;
+    target.querySelectorAll(".free-ride-session").forEach(element => element.remove());
+
+    const eyebrow = target.querySelector(".eyebrow");
+    if (eyebrow) eyebrow.textContent = "FREE EFFORT";
+}
+
+function initFreeRideControls() {
+    loadFreeRideSettings();
+    buildLiveFreeRidePanel();
+
+    // One listener serves both copies of the panel.
+    document.addEventListener("click", event => {
+        const button = event.target.closest(".free-ride-panel button");
+        if (!button || button.disabled) return;
+
+        if (button.dataset.drivetrain) {
+            setDrivetrain(button.dataset.drivetrain);
+        } else if (button.dataset.feel) {
+            setFreeRideFeel(button.dataset.feel);
+        } else {
+            switch (button.dataset.frAction) {
+                case "gear-down": shiftVirtualGear(-1); break;
+                case "gear-up": shiftVirtualGear(1); break;
+                case "grade-down": adjustGradeTrim(-1); break;
+                case "grade-up": adjustGradeTrim(1); break;
+                case "start-session": startFreeRideSession(); break;
+                case "stop-session": stopFreeRideSession(); break;
+            }
+        }
+    });
+
+    // Up / down arrow keys shift gears while the free ride controls apply.
+    document.addEventListener("keydown", event => {
+        if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+        if (event.defaultPrevented || event.altKey || event.ctrlKey ||
+            event.metaKey || event.shiftKey) return;
+
+        const target = event.target;
+        if (target && (target.isContentEditable ||
+            /^(INPUT|SELECT|TEXTAREA)$/.test(target.tagName))) return;
+
+        if (!usesVirtualGears() || !freeRideActive || !isFreeRideContext() ||
+            currentView !== "ride" || testResultOverlay) return;
+
+        event.preventDefault();
+        shiftVirtualGear(event.key === "ArrowUp" ? 1 : -1);
+    });
+
+    updateFreeRideUi();
+}
+
+
 // ------------------------------------------------------------
 // START-UP OF THE NEW FEATURES
 // ------------------------------------------------------------
@@ -5204,6 +5724,7 @@ function initNewFeatures() {
     }
 
     initLiveRideControls();
+    initFreeRideControls();
 
     decreaseButton.addEventListener("click", applyManualTargetFromDashboard);
     increaseButton.addEventListener("click", applyManualTargetFromDashboard);

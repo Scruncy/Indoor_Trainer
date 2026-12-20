@@ -116,6 +116,77 @@
         </section>
 
 
+        <section class="card free-ride-card free-ride-panel" data-view="ride" aria-label="Free ride settings">
+
+            <div class="section-heading">
+                <div>
+                    <p class="eyebrow">FREE RIDE</p>
+                    <h2>Ride feel</h2>
+                </div>
+
+                <div class="activity-status" data-fr="status">
+                    TRAINER NOT CONNECTED
+                </div>
+            </div>
+
+            <div class="free-ride-grid">
+
+                <div class="free-ride-group">
+                    <p class="card-label">DRIVETRAIN</p>
+                    <div class="free-ride-seg" role="group" aria-label="Drivetrain">
+                        <button type="button" class="library-chip" data-drivetrain="cassette">Cassette</button>
+                        <button type="button" class="library-chip" data-drivetrain="cog">Cog with virtual gears</button>
+                    </div>
+                </div>
+
+                <div class="free-ride-group">
+                    <p class="card-label">FEEL</p>
+                    <div class="free-ride-seg" role="group" aria-label="Resistance feel">
+                        <button type="button" class="library-chip" data-feel="light">Light</button>
+                        <button type="button" class="library-chip" data-feel="normal">Normal</button>
+                        <button type="button" class="library-chip" data-feel="firm">Firm</button>
+                    </div>
+                </div>
+
+                <div class="free-ride-group view-hidden" data-fr="gear-group">
+                    <p class="card-label">VIRTUAL GEAR</p>
+                    <div class="free-ride-stepper">
+                        <button type="button" data-fr-action="gear-down" aria-label="Shift to an easier gear">&minus;</button>
+                        <div>
+                            <strong data-fr="gear-value">7</strong><small data-fr="gear-of"> / 12</small>
+                        </div>
+                        <button type="button" data-fr-action="gear-up" aria-label="Shift to a harder gear">+</button>
+                    </div>
+                    <p class="card-description" data-fr="gear-note"></p>
+                </div>
+
+                <div class="free-ride-group">
+                    <p class="card-label">GRADE ADJUSTMENT</p>
+                    <div class="free-ride-stepper">
+                        <button type="button" data-fr-action="grade-down" aria-label="Lower the grade by 0.5 percent">&minus;</button>
+                        <div>
+                            <strong data-fr="grade-value">0.0%</strong>
+                        </div>
+                        <button type="button" data-fr-action="grade-up" aria-label="Raise the grade by 0.5 percent">+</button>
+                    </div>
+                </div>
+
+            </div>
+
+            <p class="card-description free-ride-help" data-fr="help"></p>
+
+            <div class="free-ride-session">
+                <div>
+                    <p class="card-label">FREE RIDE SESSION</p>
+                    <p class="card-description">Ride with no target power. Your ride is recorded and saved as a FIT file when you stop.</p>
+                </div>
+                <button type="button" class="session-start" data-fr-action="start-session" disabled>START FREE RIDE</button>
+                <button type="button" class="session-stop" data-fr-action="stop-session" disabled>STOP</button>
+            </div>
+
+        </section>
+
+
         <section class="card controls-card" data-view="ride">
 
             <div class="section-heading">
@@ -226,6 +297,9 @@
                         <p id="liveIntervalName" class="live-sub"></p>
                     </div>
                 </div>
+
+                <!-- Free ride settings: filled from the Ride feel card, shown only during a free-effort interval -->
+                <section class="card free-ride-panel live-free-ride view-hidden" id="liveFreeRide" aria-label="Free ride settings"></section>
 
                 <div class="card">
                     <h3 class="live-heading">Workout progress</h3>
