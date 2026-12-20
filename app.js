@@ -2878,6 +2878,22 @@ let librarySearchText = "";
 let testResultOverlay = null;
 let testResultKeyHandler = null;
 let currentView = "ride";
+const FAVOURITES_STORAGE_KEY = "scruncyFavouriteWorkouts";
+
+let favouriteWorkoutIds = new Set(
+    JSON.parse(localStorage.getItem(FAVOURITES_STORAGE_KEY) || "[]")
+);
+
+function saveFavourites() {
+    localStorage.setItem(
+        FAVOURITES_STORAGE_KEY,
+        JSON.stringify([...favouriteWorkoutIds])
+    );
+}
+
+function getFavouriteKey(entry) {
+    return `${entry.source}:${entry.id}`;
+}
 
 // Ramp intervals: the trainer target is refreshed every few seconds.
 let rampTrackedIndex = -1;
@@ -2907,7 +2923,7 @@ const targetPlusButton = document.getElementById("targetPlusButton");
 const liveTargetDisplay = document.getElementById("liveTargetDisplay");
 
 const LIBRARY_CATEGORIES = [
-    "All", "Recovery", "Endurance", "Tempo",
+    "All", "Favourites", "Recovery", "Endurance", "Tempo",
     "Threshold", "VO2 Max", "Tests", "My workouts"
 ];
 
@@ -3773,7 +3789,26 @@ function createLibraryCard(entry) {
     tag.className = "library-tag tag-" +
         (entry.source === "saved" ? "custom" : entry.category.toLowerCase().replace(/[^a-z0-9]+/g, "-"));
     tag.textContent = entry.source === "saved" ? "Custom" : (isTest ? "Test" : entry.category);
-    head.append(title, tag);
+    const favourite = document.createElement("button");
+    favourite.type = "button";
+    favourite.className = "favourite-button";
+
+    const favouriteKey = getFavouriteKey(entry);
+    const isFavourite = favouriteWorkoutIds.has(favouriteKey);
+
+    favourite.textContent = isFavourite ? "★" : "☆";
+    favourite.classList.toggle("is-favourite", isFavourite);
+    favourite.dataset.favouriteKey = favouriteKey;
+    favourite.setAttribute("aria-label",
+        isFavourite ? "Remove from favourites" : "Add to favourites"
+    );
+    favourite.setAttribute("aria-pressed", String(isFavourite));
+
+    const categoryGroup = document.createElement("div");
+    categoryGroup.className = "library-card-category";
+    categoryGroup.append(tag, favourite);
+
+    head.append(title, categoryGroup);
 
     const profile = document.createElement("div");
     profile.className = "profile-bars";
@@ -3849,7 +3884,10 @@ function renderWorkoutLibrary() {
     const search = librarySearchText.trim().toLowerCase();
     const entries = getLibraryEntries().filter(entry => {
         const categoryMatch =
-            libraryFilter === "All" || entry.category === libraryFilter;
+            libraryFilter === "All" ||
+            (libraryFilter === "Favourites"
+                ? favouriteWorkoutIds.has(getFavouriteKey(entry))
+                : entry.category === libraryFilter);
         const searchMatch = !search ||
             entry.workout.name.toLowerCase().includes(search) ||
             (entry.workout.description || "").toLowerCase().includes(search);
@@ -3859,9 +3897,11 @@ function renderWorkoutLibrary() {
     if (entries.length === 0) {
         const empty = document.createElement("p");
         empty.className = "card-description";
-        empty.textContent = libraryFilter === "My workouts"
-            ? "No saved workouts yet. Create one in the Builder."
-            : "No workouts match. Try another category or search.";
+        empty.textContent = libraryFilter === "Favourites"
+            ? "No favourites yet. Click a star on a workout to add it here."
+            : libraryFilter === "My workouts"
+                ? "No saved workouts yet. Create one in the Builder."
+                : "No workouts match. Try another category or search.";
         workoutLibraryGrid.appendChild(empty);
         return;
     }
@@ -3880,6 +3920,21 @@ function findLibraryEntry(source, id) {
 }
 
 function handleLibraryClick(event) {
+    const favouriteButton = event.target.closest("[data-favourite-key]");
+
+    if (favouriteButton) {
+        const key = favouriteButton.dataset.favouriteKey;
+
+        if (favouriteWorkoutIds.has(key)) {
+            favouriteWorkoutIds.delete(key);
+        } else {
+            favouriteWorkoutIds.add(key);
+        }
+
+        saveFavourites();
+        renderWorkoutLibrary();
+        return;
+    }
     const chip = event.target.closest("[data-category]");
     if (chip) {
         libraryFilter = chip.dataset.category;

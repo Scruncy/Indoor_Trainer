@@ -993,6 +993,30 @@ header { gap: 20px; flex-wrap: wrap; }
 .library-card.featured .profile-bars { height: 120px; }
 .library-card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
 .library-card-head h3 { font-size: 18px; }
+.library-card-category {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.favourite-button {
+    background: transparent;
+    border: none;
+    padding: 2px 5px;
+    font-size: 25px;
+    line-height: 1;
+    color: #858585;
+    cursor: pointer;
+    min-height: 32px;
+}
+
+.favourite-button.is-favourite {
+    color: #ffd700;
+}
+
+.favourite-button:hover {
+    transform: scale(1.15);
+}
 .library-tag {
     font-size: 11px;
     font-weight: 800;
